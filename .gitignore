@@ -1,0 +1,18 @@
+*.iml
+.gradle/
+.kotlin/
+.idea/
+/local.properties
+local.properties
+.DS_Store
+/build/
+app/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# Non-runtime / reference artifacts
+source code/
+pooline_app_icon.png
