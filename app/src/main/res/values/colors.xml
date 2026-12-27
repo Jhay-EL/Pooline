@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#090D16</color>
+    <color name="pooline_bg">#090D16</color>
+    <color name="pooline_surface">#111827</color>
+    <color name="pooline_emerald">#10B981</color>
+    <color name="pooline_emerald_dark">#059669</color>
+    <color name="pooline_cyan">#38BDF8</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

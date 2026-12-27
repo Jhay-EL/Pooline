@@ -1,0 +1,15 @@
+<resources>
+    <style name="Theme.Pooline" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/pooline_emerald</item>
+        <item name="colorPrimaryVariant">@color/pooline_emerald_dark</item>
+        <item name="colorOnPrimary">@color/black</item>
+        <item name="colorSecondary">@color/pooline_cyan</item>
+        <item name="colorSecondaryVariant">@color/pooline_cyan</item>
+        <item name="colorOnSecondary">@color/black</item>
+        <item name="android:windowBackground">@color/pooline_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>
