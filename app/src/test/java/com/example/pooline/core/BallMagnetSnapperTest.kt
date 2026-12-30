@@ -103,6 +103,68 @@ class BallMagnetSnapperTest {
         assertTrue(hypot((cueBalls[0].center.x - 400f).toDouble(), (cueBalls[0].center.y - 340f).toDouble()) < 4.5)
     }
 
+    @Test
+    fun ignoresDropShadowsAndEnforcesSingleCueBallWithStripes() {
+        val w = 640
+        val h = 320
+        val feltBlue = argb(30, 130, 175)
+        val shadowBlue = argb(18, 78, 105) // darker felt drop shadow (same hue)
+        val pixels = IntArray(w * h) { feltBlue }
+        val table = Rect4(100f, 60f, 540f, 280f) // ballR ~ 6.82px
+
+        // Ball 1: True white cue ball at (220, 170) with a drop shadow shifted (+3, +3)
+        drawDisc(pixels, w, h, 223, 173, 7, shadowBlue)
+        drawDisc(pixels, w, h, 220, 170, 7, argb(245, 245, 245))
+
+        // Ball 2: Striped ball (mostly white with colored middle band) at (380, 170)
+        drawDisc(pixels, w, h, 383, 173, 7, shadowBlue)
+        drawDisc(pixels, w, h, 380, 170, 7, argb(242, 242, 242))
+        for (y in 167..173) {
+            for (x in 374..386) {
+                if (hypot((x - 380).toDouble(), (y - 170).toDouble()) <= 6.5) {
+                    pixels[y * w + x] = argb(220, 35, 35)
+                }
+            }
+        }
+
+        val frame = ArgbFrame(w, h, pixels)
+        val detected = BallMagnetSnapper.scanTableBalls(frame, table, 1280, 640)
+
+        assertEquals(2, detected.size)
+        val cueBalls = detected.filter { it.isCueBall }
+        assertEquals("Only the pure white ball should be classified as cue ball", 1, cueBalls.size)
+        // Shadow must not pull cue ball center away from (440, 340)
+        assertTrue("Expected cue X near 440, got ${cueBalls[0].center.x}", abs(cueBalls[0].center.x - 440f) < 3.0f)
+        assertTrue("Expected cue Y near 340, got ${cueBalls[0].center.y}", abs(cueBalls[0].center.y - 340f) < 3.0f)
+    }
+
+    @Test
+    fun detectTableRectFindsInnerFeltCushionBounds() {
+        val w = 640
+        val h = 360
+        val woodBorder = argb(65, 38, 22)
+        val feltBlue = argb(30, 130, 175)
+        val pixels = IntArray(w * h) { woodBorder }
+
+        // Draw a 2:1 felt rectangle from (100, 90) to (540, 310) -> width=440, height=220
+        for (y in 90..310) {
+            for (x in 100..540) {
+                pixels[y * w + x] = feltBlue
+            }
+        }
+        // Add a few balls inside the table so detection handles real obstacles
+        drawDisc(pixels, w, h, 240, 200, 7, argb(245, 245, 245))
+        drawDisc(pixels, w, h, 380, 180, 7, argb(220, 40, 40))
+
+        val frame = ArgbFrame(w, h, pixels)
+        val detected = BallMagnetSnapper.detectTableRect(frame, screenWidth = 1280, screenHeight = 720)
+        assertTrue("Table rect should be detected", detected != null)
+        assertTrue("left=${detected!!.left}", abs(detected.left - 200f) < 6f)
+        assertTrue("top=${detected.top}", abs(detected.top - 180f) < 6f)
+        assertTrue("right=${detected.right}", abs(detected.right - 1080f) < 6f)
+        assertTrue("bottom=${detected.bottom}", abs(detected.bottom - 620f) < 6f)
+    }
+
     private fun argb(r: Int, g: Int, b: Int): Int =
         (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
 

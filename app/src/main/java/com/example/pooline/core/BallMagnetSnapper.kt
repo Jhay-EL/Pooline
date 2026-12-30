@@ -1,10 +1,14 @@
 package com.example.pooline.core
 
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Pure pixel-buffer representation so [BallMagnetSnapper] works identically on Android
@@ -24,20 +28,31 @@ class ArgbFrame(
 data class DetectedBall(
     val center: PointF2,
     val confidence: Float,
-    val isCueBall: Boolean = false
+    val isCueBall: Boolean = false,
+    val estimatedRadiusPx: Float = 0f
 )
 
 /**
- * 1-shot **Table Ball Scanner** & local **Ball Magnet**:
- * - [scanTableBalls] scans the entire calibrated table once on a single clean snapshot
- *   (captured via Shizuku only when 🎯 is tapped) and returns every detected ball center.
- * - [snapToBallCenter] runs a fast local `±2.5 × ballRadius` refinement around any tap
- *   so the pocket-lines ring locks dead-center onto the target ball to sub-pixel accuracy.
+ * 1-shot **Table Ball Scanner**, local **Ball Magnet**, and **Auto Table Aligner**:
+ * - [scanTableBalls] scans the calibrated table once on a single clean snapshot using
+ *   felt-aware inward-only multi-radius Sobel radial voting + rim-contour least-squares
+ *   circle refinement, and guarantees at most one cue ball via continuous whiteness scoring.
+ * - [snapToBallCenter] runs a fast local `±2.5 × ballRadius` refinement around any tap.
+ * - [detectTableRect] automatically locates the inner felt cushion noses on a clean snapshot
+ *   for 1-tap table calibration.
  */
 object BallMagnetSnapper {
 
-    private const val EDGE_GRAD_THRESHOLD = 52f
+    private const val EDGE_GRAD_THRESHOLD = 48f
     private const val MAX_DETECTED_BALLS = 22
+    private const val MIN_CUE_SCORE = 0.78f
+
+    private val MULTI_RADII_SCALES = floatArrayOf(0.94f, 1.00f, 1.06f)
+    private val MULTI_RADII_WEIGHTS = floatArrayOf(0.55f, 1.00f, 0.55f)
+
+    private val RIM_ANGLES = DoubleArray(16) { it * (2.0 * PI / 16.0) }
+    private val RIM_COS = FloatArray(16) { cos(RIM_ANGLES[it]).toFloat() }
+    private val RIM_SIN = FloatArray(16) { sin(RIM_ANGLES[it]).toFloat() }
 
     private data class FeltModel(
         val r: Int,
@@ -54,15 +69,25 @@ object BallMagnetSnapper {
         val votes: Float
     )
 
+    private data class AcceptedCandidate(
+        val frameX: Float,
+        val frameY: Float,
+        val radiusFrame: Float,
+        val votes: Float,
+        val cueScore: Float
+    )
+
     /**
      * Scans the entire [tableInFrame] once on a clean [frame] and returns all detected balls
-     * in screen coordinates (sorted strongest-first, NMS-deduplicated, pockets excluded).
+     * in screen coordinates (sorted strongest-first, NMS-deduplicated, pockets excluded,
+     * with at most one ball classified as the cue ball).
      */
     fun scanTableBalls(
         frame: ArgbFrame,
         tableInFrame: Rect4,
         screenWidth: Int,
-        screenHeight: Int
+        screenHeight: Int,
+        ballRadiusRatio: Float = PoolAimSettings.DEFAULT_BALL_RADIUS_RATIO
     ): List<DetectedBall> {
         if (frame.width < 64 || frame.height < 64 || screenWidth <= 0 || screenHeight <= 0) {
             return emptyList()
@@ -73,7 +98,7 @@ object BallMagnetSnapper {
 
         val sx = frame.width.toFloat() / screenWidth.toFloat()
         val sy = frame.height.toFloat() / screenHeight.toFloat()
-        val ballR = (tableInFrame.width * 0.0155f).coerceIn(4f, 36f)
+        val ballR = (tableInFrame.width * ballRadiusRatio).coerceIn(4f, 36f)
         val felt = estimateFeltModel(frame, tableInFrame)
 
         val pad = (ballR * 0.6f).roundToInt().coerceAtLeast(3)
@@ -85,7 +110,7 @@ object BallMagnetSnapper {
         val rh = y1 - y0 + 1
         if (rw < 12 || rh < 12) return emptyList()
 
-        val acc = computeRadialVoteAccumulator(frame, x0, y0, rw, rh, ballR)
+        val acc = computeRadialVoteAccumulator(frame, x0, y0, rw, rh, ballR, felt)
 
         val pockets = arrayOf(
             PointF2(tableInFrame.left, tableInFrame.top),
@@ -101,7 +126,7 @@ object BallMagnetSnapper {
         val maxX = tableInFrame.right - inset
         val minY = tableInFrame.top + inset
         val maxY = tableInFrame.bottom - inset
-        val minVotes = max(16f, ballR * 2.4f)
+        val minVotes = max(18f, ballR * 3.0f)
         val hsv = FloatArray(3)
 
         val candidates = ArrayList<RawCandidate>(64)
@@ -144,33 +169,53 @@ object BallMagnetSnapper {
         candidates.sortByDescending { it.votes }
 
         val minCenterDist = ballR * 1.70f
-        val accepted = ArrayList<DetectedBall>(min(candidates.size, MAX_DETECTED_BALLS))
-        val acceptedFrameCenters = ArrayList<PointF2>(min(candidates.size, MAX_DETECTED_BALLS))
+        val accepted = ArrayList<AcceptedCandidate>(min(candidates.size, MAX_DETECTED_BALLS))
 
         for (c in candidates) {
             if (accepted.size >= MAX_DETECTED_BALLS) break
 
-            val (refX, refY) = refinePeakSubpixel(acc, rw, rh, x0, y0, c.fx, c.fy)
+            val (accX, accY) = refinePeakSubpixel(acc, rw, rh, x0, y0, c.fx, c.fy)
+            val (refX, refY, refR) = refineBallCenterOnRim(frame, accX, accY, ballR, felt, hsv)
+
             var overlaps = false
-            for (prev in acceptedFrameCenters) {
-                if (hypot((refX - prev.x).toDouble(), (refY - prev.y).toDouble()) < minCenterDist) {
+            for (prev in accepted) {
+                if (hypot((refX - prev.frameX).toDouble(), (refY - prev.frameY).toDouble()) < minCenterDist) {
                     overlaps = true
                     break
                 }
             }
             if (overlaps) continue
 
-            acceptedFrameCenters.add(PointF2(refX, refY))
-            val cue = isLikelyCueBall(frame, refX.roundToInt(), refY.roundToInt(), ballR, hsv)
+            val score = cueBallWhitenessScore(frame, refX, refY, refR, hsv)
             accepted.add(
-                DetectedBall(
-                    center = PointF2(refX / sx, refY / sy),
-                    confidence = c.votes,
-                    isCueBall = cue
+                AcceptedCandidate(
+                    frameX = refX,
+                    frameY = refY,
+                    radiusFrame = refR,
+                    votes = c.votes,
+                    cueScore = score
                 )
             )
         }
-        return accepted
+
+        // Enforce at most ONE cue ball per table: pick the single highest-scoring white ball
+        var bestCueIdx = -1
+        var bestCueScore = MIN_CUE_SCORE
+        for (i in accepted.indices) {
+            if (accepted[i].cueScore >= bestCueScore) {
+                bestCueScore = accepted[i].cueScore
+                bestCueIdx = i
+            }
+        }
+
+        return accepted.mapIndexed { idx, a ->
+            DetectedBall(
+                center = PointF2(a.frameX / sx, a.frameY / sy),
+                confidence = a.votes,
+                isCueBall = idx == bestCueIdx,
+                estimatedRadiusPx = a.radiusFrame / sx
+            )
+        }
     }
 
     /**
@@ -183,7 +228,8 @@ object BallMagnetSnapper {
         tableInFrame: Rect4,
         tapInScreen: PointF2,
         screenWidth: Int,
-        screenHeight: Int
+        screenHeight: Int,
+        ballRadiusRatio: Float = PoolAimSettings.DEFAULT_BALL_RADIUS_RATIO
     ): Pair<PointF2, Boolean> {
         if (frame.width < 64 || frame.height < 64 || screenWidth <= 0 || screenHeight <= 0) {
             return tapInScreen to false
@@ -194,7 +240,7 @@ object BallMagnetSnapper {
         val tapX = (tapInScreen.x * sx).roundToInt().coerceIn(2, frame.width - 3)
         val tapY = (tapInScreen.y * sy).roundToInt().coerceIn(2, frame.height - 3)
 
-        val ballR = (tableInFrame.width * 0.0155f).coerceIn(4f, 36f)
+        val ballR = (tableInFrame.width * ballRadiusRatio).coerceIn(4f, 36f)
         val felt = estimateFeltModel(frame, tableInFrame)
 
         // Local ROI: +-2.5 * ballR around the tap
@@ -207,11 +253,11 @@ object BallMagnetSnapper {
         val rh = y1 - y0 + 1
         if (rw < 8 || rh < 8) return tapInScreen to false
 
-        val acc = computeRadialVoteAccumulator(frame, x0, y0, rw, rh, ballR)
+        val acc = computeRadialVoteAccumulator(frame, x0, y0, rw, rh, ballR, felt)
 
         // Find strongest non-felt circle peak within 1.9 * ballR of the tap
         val maxSearchR = ballR * 1.9f
-        val minVotes = max(14f, ballR * 2.2f)
+        val minVotes = max(16f, ballR * 2.6f)
         val hsv = FloatArray(3)
         var bestScore = 0f
         var bestX = -1
@@ -239,22 +285,145 @@ object BallMagnetSnapper {
 
         if (bestX < 0) return tapInScreen to false
 
-        val (refinedX, refinedY) = refinePeakSubpixel(acc, rw, rh, x0, y0, bestX, bestY)
+        val (accX, accY) = refinePeakSubpixel(acc, rw, rh, x0, y0, bestX, bestY)
+        val (refinedX, refinedY, _) = refineBallCenterOnRim(frame, accX, accY, ballR, felt, hsv)
         val outScreen = PointF2(refinedX / sx, refinedY / sy)
         return outScreen to true
     }
 
+    /**
+     * Automatically detects the inner cushion rectangle of the pool table in [frame] by
+     * estimating the dominant table felt color in the table interior and finding the exact
+     * horizontal/vertical felt-coverage boundaries. Returns screen coordinates or null if
+     * no valid ~2:1 table felt region is found.
+     */
+    fun detectTableRect(
+        frame: ArgbFrame,
+        screenWidth: Int,
+        screenHeight: Int,
+        hintScreenRect: Rect4? = null
+    ): Rect4? {
+        if (frame.width < 120 || frame.height < 64 || screenWidth <= 0 || screenHeight <= 0) {
+            return null
+        }
+        val sx = frame.width.toFloat() / screenWidth.toFloat()
+        val sy = frame.height.toFloat() / screenHeight.toFloat()
+
+        // Seed region where the table felt reliably lives (either user's hint or default 8BP center)
+        val seedRect = if (hintScreenRect != null && hintScreenRect.width > 120f && hintScreenRect.height > 60f) {
+            Rect4(
+                left = (hintScreenRect.left * sx).coerceIn(0f, frame.width - 1f),
+                top = (hintScreenRect.top * sy).coerceIn(0f, frame.height - 1f),
+                right = (hintScreenRect.right * sx).coerceIn(1f, frame.width - 1f),
+                bottom = (hintScreenRect.bottom * sy).coerceIn(1f, frame.height - 1f)
+            )
+        } else {
+            Rect4(
+                left = frame.width * 0.22f,
+                top = frame.height * 0.34f,
+                right = frame.width * 0.78f,
+                bottom = frame.height * 0.80f
+            )
+        }
+
+        val felt = estimateFeltModel(frame, seedRect)
+        val hsv = FloatArray(3)
+
+        // Build per-row felt coverage across the horizontal interior band
+        val bandX0 = (frame.width * 0.12f).roundToInt().coerceIn(0, frame.width - 1)
+        val bandX1 = (frame.width * 0.88f).roundToInt().coerceIn(bandX0 + 1, frame.width - 1)
+        val rowFeltCount = IntArray(frame.height)
+        val colStep = max(1, (bandX1 - bandX0) / 160)
+        var maxRowFelt = 0
+        for (y in 0 until frame.height) {
+            var count = 0
+            var x = bandX0
+            while (x <= bandX1) {
+                if (isFelt(frame.getPixel(x, y), felt, hsv)) count++
+                x += colStep
+            }
+            rowFeltCount[y] = count
+            if (count > maxRowFelt) maxRowFelt = count
+        }
+        if (maxRowFelt < 25) return null
+
+        val rowThresh = (maxRowFelt * 0.45f).roundToInt().coerceAtLeast(10)
+        val (topY, bottomY) = findLongestRun(rowFeltCount, rowThresh) ?: return null
+        val tableH = bottomY - topY
+        if (tableH < frame.height * 0.32f) return null
+
+        // Build per-column felt coverage strictly inside [topY..bottomY]
+        val colFeltCount = IntArray(frame.width)
+        val rowStep = max(1, tableH / 90)
+        var maxColFelt = 0
+        for (x in 0 until frame.width) {
+            var count = 0
+            var y = topY
+            while (y <= bottomY) {
+                if (isFelt(frame.getPixel(x, y), felt, hsv)) count++
+                y += rowStep
+            }
+            colFeltCount[x] = count
+            if (count > maxColFelt) maxColFelt = count
+        }
+        if (maxColFelt < 15) return null
+
+        val colThresh = (maxColFelt * 0.45f).roundToInt().coerceAtLeast(8)
+        val (leftX, rightX) = findLongestRun(colFeltCount, colThresh) ?: return null
+        val tableW = rightX - leftX
+        if (tableW < frame.width * 0.40f) return null
+
+        val aspect = tableW.toFloat() / tableH.toFloat()
+        if (aspect !in 1.65f..2.35f) return null
+
+        return Rect4(
+            left = leftX / sx,
+            top = topY / sy,
+            right = rightX / sx,
+            bottom = bottomY / sy
+        ).normalized()
+    }
+
+    private fun findLongestRun(counts: IntArray, threshold: Int): Pair<Int, Int>? {
+        var bestStart = -1
+        var bestEnd = -1
+        var curStart = -1
+        for (i in counts.indices) {
+            if (counts[i] >= threshold) {
+                if (curStart < 0) curStart = i
+                if (i - curStart > bestEnd - bestStart) {
+                    bestStart = curStart
+                    bestEnd = i
+                }
+            } else {
+                curStart = -1
+            }
+        }
+        return if (bestStart >= 0 && bestEnd > bestStart) bestStart to bestEnd else null
+    }
+
+    /**
+     * Felt-aware inward-only multi-radius RGB Sobel radial vote accumulator:
+     * - Ignores felt-to-felt edges (drop shadows & felt texture), eliminating shadow center bias.
+     * - Votes strictly inward from felt into non-felt ball interiors across 3 tight radii
+     *   (`0.94R`, `1.00R`, `1.06R`) for robustness to minor calibration offsets.
+     * - Casts light symmetric votes on non-felt-to-non-felt edges so touching/frozen balls remain detectable.
+     */
     private fun computeRadialVoteAccumulator(
         frame: ArgbFrame,
         x0: Int,
         y0: Int,
         rw: Int,
         rh: Int,
-        ballR: Float
+        ballR: Float,
+        felt: FeltModel
     ): FloatArray {
         val rCh = IntArray(rw * rh)
         val gCh = IntArray(rw * rh)
         val bCh = IntArray(rw * rh)
+        val feltMask = BooleanArray(rw * rh)
+        val hsv = FloatArray(3)
+
         for (y in 0 until rh) {
             val fy = y0 + y
             val rowOff = y * rw
@@ -263,11 +432,13 @@ object BallMagnetSnapper {
                 rCh[rowOff + x] = (p ushr 16) and 0xFF
                 gCh[rowOff + x] = (p ushr 8) and 0xFF
                 bCh[rowOff + x] = p and 0xFF
+                feltMask[rowOff + x] = isFeltOrShadow(p, felt, hsv)
             }
         }
 
-        // 3-channel max-contrast RGB Sobel + fixed-radius circular voting
+        val probeStep = if (ballR >= 8f) 2f else 1.2f
         val acc = FloatArray(rw * rh)
+
         for (y in 1 until rh - 1) {
             val ro = y * rw
             val po = (y - 1) * rw
@@ -310,11 +481,50 @@ object BallMagnetSnapper {
 
                 val ux = gx / mag
                 val uy = gy / mag
-                vote3x3(acc, rw, rh, (x + ux * ballR).roundToInt(), (y + uy * ballR).roundToInt())
-                vote3x3(acc, rw, rh, (x - ux * ballR).roundToInt(), (y - uy * ballR).roundToInt())
+
+                val pxPlus = (x + ux * probeStep).roundToInt().coerceIn(0, rw - 1)
+                val pyPlus = (y + uy * probeStep).roundToInt().coerceIn(0, rh - 1)
+                val pxMinus = (x - ux * probeStep).roundToInt().coerceIn(0, rw - 1)
+                val pyMinus = (y - uy * probeStep).roundToInt().coerceIn(0, rh - 1)
+
+                val plusIsFelt = feltMask[pyPlus * rw + pxPlus]
+                val minusIsFelt = feltMask[pyMinus * rw + pxMinus]
+
+                // Skip felt-to-felt edges (drop shadows & table markings)
+                if (plusIsFelt && minusIsFelt) continue
+
+                if (minusIsFelt && !plusIsFelt) {
+                    // Strictly inward toward +u
+                    voteMultiRadius(acc, rw, rh, x, y, ux, uy, ballR, 1.0f)
+                } else if (plusIsFelt && !minusIsFelt) {
+                    // Strictly inward toward -u
+                    voteMultiRadius(acc, rw, rh, x, y, -ux, -uy, ballR, 1.0f)
+                } else {
+                    // Both sides non-felt (touching balls or internal stripe): light symmetric vote
+                    voteMultiRadius(acc, rw, rh, x, y, ux, uy, ballR, 0.35f)
+                    voteMultiRadius(acc, rw, rh, x, y, -ux, -uy, ballR, 0.35f)
+                }
             }
         }
         return acc
+    }
+
+    private fun voteMultiRadius(
+        acc: FloatArray,
+        w: Int,
+        h: Int,
+        x: Int,
+        y: Int,
+        ux: Float,
+        uy: Float,
+        ballR: Float,
+        dirWeight: Float
+    ) {
+        for (i in MULTI_RADII_SCALES.indices) {
+            val r = ballR * MULTI_RADII_SCALES[i]
+            val wt = dirWeight * MULTI_RADII_WEIGHTS[i]
+            vote3x3(acc, w, h, (x + ux * r).roundToInt(), (y + uy * r).roundToInt(), wt)
+        }
     }
 
     private fun refinePeakSubpixel(
@@ -348,14 +558,112 @@ object BallMagnetSnapper {
         return refinedX to refinedY
     }
 
-    private fun vote3x3(acc: FloatArray, w: Int, h: Int, cx: Int, cy: Int) {
+    /**
+     * Casts 16 radial rays outward from the accumulator peak to locate exact non-felt-to-felt
+     * rim pixels and solves a Kåsa algebraic least-squares circle fit for sub-pixel accuracy
+     * (~0.2 px) and measured radius estimation.
+     */
+    private fun refineBallCenterOnRim(
+        frame: ArgbFrame,
+        initX: Float,
+        initY: Float,
+        ballR: Float,
+        felt: FeltModel,
+        hsv: FloatArray
+    ): Triple<Float, Float, Float> {
+        val rMin = (ballR * 0.55f).coerceAtLeast(2f)
+        val rMax = ballR * 1.40f
+        val step = 0.5f
+
+        val ptsX = FloatArray(16)
+        val ptsY = FloatArray(16)
+        var count = 0
+
+        for (i in 0 until 16) {
+            val cx = RIM_COS[i]
+            val sy = RIM_SIN[i]
+            var r = rMin
+            var prevNonFelt = false
+            while (r <= rMax) {
+                val px = (initX + cx * r).roundToInt()
+                val py = (initY + sy * r).roundToInt()
+                if (px !in 0 until frame.width || py !in 0 until frame.height) break
+                val isF = isFeltOrShadow(frame.getPixel(px, py), felt, hsv)
+                if (!isF) {
+                    prevNonFelt = true
+                } else if (prevNonFelt) {
+                    val edgeR = r - step * 0.5f
+                    ptsX[count] = initX + cx * edgeR
+                    ptsY[count] = initY + sy * edgeR
+                    count++
+                    break
+                }
+                r += step
+            }
+        }
+
+        if (count < 8) return Triple(initX, initY, ballR)
+
+        // Kåsa least-squares circle fit in centered local coordinates for numerical stability
+        var mx = 0.0
+        var my = 0.0
+        for (i in 0 until count) {
+            mx += ptsX[i]
+            my += ptsY[i]
+        }
+        mx /= count
+        my /= count
+
+        var suu = 0.0
+        var suv = 0.0
+        var svv = 0.0
+        var suuu = 0.0
+        var svvv = 0.0
+        var suvv = 0.0
+        var svuu = 0.0
+        for (i in 0 until count) {
+            val u = ptsX[i] - mx
+            val v = ptsY[i] - my
+            val uu = u * u
+            val vv = v * v
+            suu += uu
+            suv += u * v
+            svv += vv
+            suuu += uu * u
+            svvv += vv * v
+            suvv += u * vv
+            svuu += v * uu
+        }
+        val det = suu * svv - suv * suv
+        if (abs(det) < 1e-6) return Triple(initX, initY, ballR)
+
+        val rhs1 = 0.5 * (suuu + suvv)
+        val rhs2 = 0.5 * (svvv + svuu)
+        val uc = (rhs1 * svv - rhs2 * suv) / det
+        val vc = (suu * rhs2 - suv * rhs1) / det
+
+        val fitX = (mx + uc).toFloat()
+        val fitY = (my + vc).toFloat()
+        val fitR = sqrt((uc * uc + vc * vc + (suu + svv) / count).coerceAtLeast(1.0)).toFloat()
+
+        val shift = hypot(fitX - initX, fitY - initY)
+        if (!fitX.isFinite() || !fitY.isFinite() || !fitR.isFinite()) {
+            return Triple(initX, initY, ballR)
+        }
+        if (shift > ballR * 0.35f || fitR < ballR * 0.78f || fitR > ballR * 1.25f) {
+            return Triple(initX, initY, ballR)
+        }
+        return Triple(fitX, fitY, fitR)
+    }
+
+    private fun vote3x3(acc: FloatArray, w: Int, h: Int, cx: Int, cy: Int, weight: Float) {
         if (cx !in 1 until w - 1 || cy !in 1 until h - 1) return
         val i = cy * w + cx
-        acc[i] += 2f
-        acc[i - 1] += 1f
-        acc[i + 1] += 1f
-        acc[i - w] += 1f
-        acc[i + w] += 1f
+        acc[i] += 2f * weight
+        acc[i - 1] += weight
+        acc[i + 1] += weight
+        acc[i - w] += weight
+        acc[i + w] += weight
     }
 
     private fun isSolidBallInterior(
@@ -380,7 +688,7 @@ object BallMagnetSnapper {
             val y = cy + oy
             if (x in 0 until frame.width && y in 0 until frame.height) {
                 total++
-                if (!isFelt(frame.getPixel(x, y), felt, hsv)) {
+                if (!isFeltOrShadow(frame.getPixel(x, y), felt, hsv)) {
                     nonFelt++
                 }
             }
@@ -388,36 +696,59 @@ object BallMagnetSnapper {
         return total >= 7 && nonFelt >= 6
     }
 
-    private fun isLikelyCueBall(
+    /**
+     * Continuous 0..1 whiteness score across 17 points covering both core and rim.
+     * Penalizes any strongly colored patch (rejects striped balls with white bands and
+     * dark balls with white number circles).
+     */
+    private fun cueBallWhitenessScore(
         frame: ArgbFrame,
-        cx: Int,
-        cy: Int,
+        cx: Float,
+        cy: Float,
         ballR: Float,
         hsv: FloatArray
-    ): Boolean {
-        // Sample out near the ball's rim (0.68 * ballR) so object balls with a white number circle
-        // in the middle (like the 8-ball) are NOT misclassified as the cue ball.
-        val r = max(2, (ballR * 0.68f).roundToInt())
-        val d = max(1, (r * 0.7f).roundToInt())
-        val offsets = arrayOf(
-            0 to 0,
-            r to 0, -r to 0, 0 to r, 0 to -r,
-            d to d, -d to d, d to -d, -d to -d
+    ): Float {
+        val rInner = (ballR * 0.34f).coerceAtLeast(1.5f)
+        val rOuter = (ballR * 0.66f).coerceAtLeast(2.0f)
+        val dOuter = rOuter * 0.707f
+        val dInner = rInner * 0.707f
+
+        val offsetsX = floatArrayOf(
+            0f,
+            rInner, -rInner, 0f, 0f,
+            dInner, -dInner, dInner, -dInner,
+            rOuter, -rOuter, 0f, 0f,
+            dOuter, -dOuter, dOuter, -dOuter
         )
-        var whiteCount = 0
+        val offsetsY = floatArrayOf(
+            0f,
+            0f, 0f, rInner, -rInner,
+            dInner, dInner, -dInner, -dInner,
+            0f, 0f, rOuter, -rOuter,
+            dOuter, dOuter, -dOuter, -dOuter
+        )
+
+        var whitePts = 0f
+        var coloredPts = 0
         var total = 0
-        for ((ox, oy) in offsets) {
-            val x = cx + ox
-            val y = cy + oy
+        for (i in offsetsX.indices) {
+            val x = (cx + offsetsX[i]).roundToInt()
+            val y = (cy + offsetsY[i]).roundToInt()
             if (x in 0 until frame.width && y in 0 until frame.height) {
                 total++
                 rgbToHsv(frame.getPixel(x, y), hsv)
-                if (hsv[1] <= 0.22f && hsv[2] >= 0.76f) {
-                    whiteCount++
+                val s = hsv[1]
+                val v = hsv[2]
+                if (s <= 0.22f && v >= 0.72f) {
+                    // Reward purer white (lower sat, higher brightness)
+                    whitePts += 0.75f + 0.25f * (1f - s / 0.22f) * ((v - 0.72f) / 0.28f).coerceIn(0f, 1f)
+                } else if (s >= 0.40f || v < 0.45f) {
+                    coloredPts++
                 }
             }
         }
-        return total >= 8 && whiteCount >= 7
+        if (total < 10 || coloredPts >= 3) return 0f
+        return (whitePts / total.toFloat()) - coloredPts * 0.12f
     }
 
     private fun estimateFeltModel(frame: ArgbFrame, table: Rect4): FeltModel {
@@ -478,6 +809,18 @@ object BallMagnetSnapper {
         val diff = abs(hsv[0] - felt.hue)
         val hDiff = min(diff, 360f - diff)
         return hsv[1] >= 0.30f && hsv[2] in 0.16f..0.90f && hDiff <= 14f
+    }
+
+    /**
+     * Matches both regular table felt and slightly darker drop-shadow felt (same hue as felt,
+     * darker luminance, still chromatic — never matches a neutral black 8-ball).
+     */
+    private fun isFeltOrShadow(argb: Int, felt: FeltModel, hsv: FloatArray): Boolean {
+        if (isFelt(argb, felt, hsv)) return true
+        rgbToHsv(argb, hsv)
+        val diff = abs(hsv[0] - felt.hue)
+        val hDiff = min(diff, 360f - diff)
+        return hsv[1] >= 0.32f && hsv[2] in 0.12f..0.70f && hDiff <= 12f
     }
 
     private fun rgbToHsv(argb: Int, out: FloatArray) {
