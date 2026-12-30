@@ -75,6 +75,16 @@ class ShizukuSnapshotClient(private val context: Context) {
     fun getStatus(): Status = checkStatus()
 
     /**
+     * Pre-binds the Shizuku UserService in the background so the very first 🎯 tap
+     * captures with minimal latency. No capture is performed here.
+     */
+    fun warmUp() {
+        if (checkStatus() == Status.READY) {
+            mainHandler.post { ensureBound { } }
+        }
+    }
+
+    /**
      * Takes exactly ONE clean snapshot using Shizuku and delivers an [ArgbFrame] on the main thread.
      */
     fun captureOnce(maxEdge: Int = 1280, onResult: (ArgbFrame?, String?) -> Unit) {
