@@ -226,4 +226,58 @@ class PoolAimGeometryTest {
         }
         assertEquals(ShotBlockReason.OBSTRUCTED_BY_BALL, rechecked.blockReason)
     }
+
+    @Test
+    fun exactSweptImpactAndTightSqueezeDetection() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 15f
+        val obj = PointF2(500f, 250f)
+        // Top-mid entry is at (500, 0)
+        // Blocker dead on the path at (500, 120) -> impactPoint should be at y = 120 + 2*ballR = 150
+        val blocker = PointF2(500f, 120f)
+        val blocked = PoolAimGeometry.evaluateDirectPocketLines(obj, table, ballR, listOf(blocker))[1]
+        assertEquals(ShotBlockReason.OBSTRUCTED_BY_BALL, blocked.blockReason)
+        assertEquals(blocker, blocked.blockingBallCenter)
+        assertNotNull(blocked.blockPoint)
+        assertEquals(500f, blocked.blockPoint!!.x, 1e-2f)
+        assertEquals(150f, blocked.blockPoint!!.y, 1e-2f)
+
+        // Obstacle offset by 2.12 * ballR (= 31.8 px) -> CLEAR, but flagged as tight squeeze!
+        val tightObs = PointF2(500f + ballR * 2.12f, 120f)
+        val tight = PoolAimGeometry.evaluateDirectPocketLines(obj, table, ballR, listOf(tightObs))[1]
+        assertEquals(ShotBlockReason.CLEAR, tight.blockReason)
+        assertTrue(tight.isTightSqueeze)
+        assertEquals(tightObs, tight.tightBallCenter)
+    }
+
+    @Test
+    fun pocketAcceptanceBoundsAndCueKickFallback() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 15f
+
+        // Straight shot into top-middle pocket has a valid acceptance cone
+        val coneStraight = PoolAimGeometry.pocketAcceptanceBounds(PointF2(500f, 250f), 1, table, ballR)
+        assertNotNull(coneStraight)
+        assertTrue(coneStraight!!.second.x > coneStraight.first.x)
+
+        // Very shallow side-pocket approach has no clean acceptance window
+        val coneShallow = PoolAimGeometry.pocketAcceptanceBounds(PointF2(150f, 35f), 1, table, ballR)
+        assertNull(coneShallow)
+
+        // Cue ball snookered behind an obstacle wall directly in front of obj,
+        // while obj has an open shot into top-right corner -> computeGhostShot finds 1-rail kick!
+        val cue = PointF2(200f, 250f)
+        val obj = PointF2(700f, 250f)
+        val blocker = PointF2(450f, 250f) // directly blocks cue -> ghost
+        val shot = PoolAimGeometry.computeGhostShot(
+            cue = cue,
+            obj = obj,
+            rect = table,
+            ballRadius = ballR,
+            obstacles = listOf(cue, obj, blocker),
+            allowKickFallback = true
+        )
+        assertNotNull("Should find a clear shot or 1-rail kick around snooker", shot)
+        assertNotNull("Kick fallback should bounce off a cushion rail", shot!!.kickRailHit)
+    }
 }

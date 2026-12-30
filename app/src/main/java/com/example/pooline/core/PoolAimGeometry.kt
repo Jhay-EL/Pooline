@@ -1,9 +1,11 @@
 package com.example.pooline.core
 
+import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
  * Pure deterministic 2D billiards geometry & physics engine (no Android UI dependencies):
@@ -68,19 +70,48 @@ data class DirectPocketLine(
     val pocketIndex: Int, // 0..5
     val entry: PointF2,
     val blockReason: ShotBlockReason = ShotBlockReason.CLEAR,
-    val blockPoint: PointF2? = null
+    val blockPoint: PointF2? = null,
+    val blockingBallCenter: PointF2? = null,
+    val isTightSqueeze: Boolean = false,
+    val tightBallCenter: PointF2? = null,
+    val cutAngleDeg: Float? = null,
+    val ghostBall: PointF2? = null,
+    val cueBlocked: Boolean = false,
+    val cueBlockPoint: PointF2? = null,
+    val cueBlockingBallCenter: PointF2? = null
 ) {
     val isBlocked: Boolean get() = blockReason != ShotBlockReason.CLEAR
+    val isPlayableWithCue: Boolean
+        get() = !isBlocked && !cueBlocked &&
+            (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_PLAYABLE_CUT_DEG)
 }
 
 data class EvaluatedBankPocketLine(
     val bank: BankPocketLine,
     val entry: PointF2,
     val blockReason: ShotBlockReason = ShotBlockReason.CLEAR,
-    val blockPoint: PointF2? = null
+    val blockPoint: PointF2? = null,
+    val blockingBallCenter: PointF2? = null,
+    val isTightSqueeze: Boolean = false,
+    val tightBallCenter: PointF2? = null,
+    val cutAngleDeg: Float? = null,
+    val ghostBall: PointF2? = null,
+    val cueBlocked: Boolean = false
 ) {
     val isBlocked: Boolean get() = blockReason != ShotBlockReason.CLEAR
+    val isPlayableWithCue: Boolean
+        get() = !isBlocked && !cueBlocked &&
+            (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_PLAYABLE_CUT_DEG)
 }
+
+data class KickShotInfo(
+    val pocketIndex: Int,
+    val pocketEntry: PointF2,
+    val ghostBall: PointF2,
+    val railHit: PointF2,
+    val cutAngleDeg: Float,
+    val totalLength: Float
+)
 
 data class GhostShotInfo(
     val pocketIndex: Int, // 0..5
@@ -91,6 +122,7 @@ data class GhostShotInfo(
     val difficulty: String,
     val isClear: Boolean = true,
     val bankRailHit: PointF2? = null, // non-null when routed via a 1-rail clear bank shot
+    val kickRailHit: PointF2? = null, // non-null when cue ball kicks off 1 rail to reach ghost ball
     val cueDeflectionEnd: PointF2? = null,
     val scratchRisk: Boolean = false
 )
@@ -107,9 +139,17 @@ data class PocketSnapState(
 object PoolAimGeometry {
 
     private const val EPS = 1e-3f
-    private const val SIDE_POCKET_MIN_ANGLE_DEG = 28f
-    private const val BALL_CLEARANCE_FACTOR = 1.95f
+    const val MAX_PLAYABLE_CUT_DEG = 80f
+    private const val SIDE_POCKET_JAW_HALF_RADII = 2.05f
+    private const val CORNER_POCKET_JAW_OFFSET_RADII = 2.35f
+    private const val BALL_CLEARANCE_FACTOR = 2.00f
+    private const val BALL_TIGHT_FACTOR = 2.28f
     private const val SELF_BALL_IGNORE_FACTOR = 1.45f
+
+    private data class BallCollisionHit(
+        val impactPoint: PointF2,
+        val blockerCenter: PointF2
+    )
 
     fun dist(a: PointF2, b: PointF2): Float = hypot(a.x - b.x, a.y - b.y)
 
@@ -343,7 +383,8 @@ object PoolAimGeometry {
 
     /**
      * Pick the easiest (smallest cut angle) direct pocket with NO obstacle balls blocking
-     * either `cue -> ghostBall` or `obj -> pocket`, and whose ghost ball lies inside [rect].
+     * either `cue -> ghostBall` or `obj -> pocketEntry`, clear of pocket jaws, and whose ghost ball
+     * lies inside the playable cushion plane.
      */
     fun bestClearPocket(
         cue: PointF2,
@@ -351,30 +392,31 @@ object PoolAimGeometry {
         rect: Rect4,
         ballRadius: Float,
         obstacles: List<PointF2>,
-        maxCut: Float = 80f
+        maxCut: Float = MAX_PLAYABLE_CUT_DEG
     ): Pair<Int, Float>? {
         val otherBalls = filterOtherBalls(obstacles, cue, obj, ballRadius)
-        val clearance = ballRadius * 2.05f
+        val clearance = ballRadius * BALL_CLEARANCE_FACTOR
         val railMargin = ballRadius * 0.55f
+        val entries = pocketEntryCenters(rect, ballRadius)
 
         var bestIdx = -1
         var bestAngle = Float.POSITIVE_INFINITY
-        val pockets = pocketCenters(rect)
-        for (i in pockets.indices) {
-            val pocket = pockets[i]
-            if (dist(obj, pocket) <= 2f * ballRadius) continue
-            val angle = cutAngle(cue, obj, pocket)
+        for (i in entries.indices) {
+            val entry = entries[i]
+            if (dist(obj, entry) <= 2f * ballRadius) continue
+            val angle = cutAngle(cue, obj, entry)
             if (angle > maxCut) continue
 
-            val ghost = ghostBall(obj, pocket, ballRadius)
+            val ghost = ghostBall(obj, entry, ballRadius)
             if (ghost.x < rect.left + railMargin || ghost.x > rect.right - railMargin ||
                 ghost.y < rect.top + railMargin || ghost.y > rect.bottom - railMargin
             ) {
                 continue
             }
 
+            if (findRailBlockPoint(obj, entry, i, entries, rect, ballRadius) != null) continue
             if (!isPathClear(cue, ghost, otherBalls, clearance)) continue
-            if (!isPathClear(obj, pocket, otherBalls, clearance)) continue
+            if (!isPathClear(obj, entry, otherBalls, clearance)) continue
 
             if (angle < bestAngle) {
                 bestAngle = angle
@@ -407,148 +449,397 @@ object PoolAimGeometry {
     }
 
     /**
+     * Returns the two cushion jaw-knuckle coordinates flanking pocket [pocketIndex].
+     */
+    fun pocketJawKnuckles(rect: Rect4, ballRadius: Float, pocketIndex: Int): Pair<PointF2, PointF2> {
+        val sideHalf = ballRadius * SIDE_POCKET_JAW_HALF_RADII
+        val cornerOff = ballRadius * CORNER_POCKET_JAW_OFFSET_RADII
+        val mid = (rect.left + rect.right) * 0.5f
+        return when (pocketIndex) {
+            0 -> PointF2(rect.left + cornerOff, rect.top) to PointF2(rect.left, rect.top + cornerOff)
+            1 -> PointF2(mid - sideHalf, rect.top) to PointF2(mid + sideHalf, rect.top)
+            2 -> PointF2(rect.right - cornerOff, rect.top) to PointF2(rect.right, rect.top + cornerOff)
+            3 -> PointF2(rect.left + cornerOff, rect.bottom) to PointF2(rect.left, rect.bottom - cornerOff)
+            4 -> PointF2(mid - sideHalf, rect.bottom) to PointF2(mid + sideHalf, rect.bottom)
+            else -> PointF2(rect.right - cornerOff, rect.bottom) to PointF2(rect.right, rect.bottom - cornerOff)
+        }
+    }
+
+    /**
+     * Computes the extreme left/right clear target points inside pocket [pocketIndex]'s mouth
+     * that still clear both cushion jaw knuckles by at least [ballRadius] when shooting from [start].
+     * Returns null when the pocket mouth is too narrow from this approach angle.
+     */
+    fun pocketAcceptanceBounds(
+        start: PointF2,
+        pocketIndex: Int,
+        rect: Rect4,
+        ballRadius: Float
+    ): Pair<PointF2, PointF2>? {
+        val (jawA, jawB) = pocketJawKnuckles(rect, ballRadius, pocketIndex)
+        val abx = jawB.x - jawA.x
+        val aby = jawB.y - jawA.y
+        val mouthWidth = hypot(abx, aby)
+        if (mouthWidth <= ballRadius * 2.05f) return null
+
+        val ux = abx / mouthWidth
+        val uy = aby / mouthWidth
+
+        // Project ball-center clearance inward from each jaw along the mouth chord
+        // Adjusted for approach obliqueness: required chord margin = ballRadius / sin(approachAngle)
+        val entry = pocketEntryCenters(rect, ballRadius)[pocketIndex]
+        val shotDir = unit(start, entry)
+        val sinAngle = abs(shotDir.x * uy - shotDir.y * ux).coerceAtLeast(0.05f)
+        val marginAlongChord = ballRadius / sinAngle
+        if (marginAlongChord * 2f >= mouthWidth) return null
+
+        val leftPt = PointF2(jawA.x + ux * marginAlongChord, jawA.y + uy * marginAlongChord)
+        val rightPt = PointF2(jawB.x - ux * marginAlongChord, jawB.y - uy * marginAlongChord)
+        return leftPt to rightPt
+    }
+
+    /**
      * Evaluate all 6 direct pocket lines from [ball] to the 6 pocket entry holes, flagging
      * any line that cannot make the pocket due to:
-     * - another ball obstructing the swept path (`OBSTRUCTED_BY_BALL`)
-     * - hitting a side-pocket jaw / rail at a shallow angle or clipping a middle-pocket jaw along the rail (`HITS_RAIL`)
+     * - another ball obstructing the swept path (`OBSTRUCTED_BY_BALL`, stopping at exact contact point)
+     * - hitting a pocket jaw knuckle or clipping an intermediate side-pocket jaw (`HITS_RAIL`)
+     * - narrow clearance (`isTightSqueeze` for 2.00R..2.28R)
+     * - when [cueBall] is provided: cut angle, ghost ball contact point, and cue-ball path obstruction
      */
     fun evaluateDirectPocketLines(
         ball: PointF2,
         rect: Rect4,
         ballRadius: Float,
-        obstacles: List<PointF2> = emptyList()
+        obstacles: List<PointF2> = emptyList(),
+        cueBall: PointF2? = null
     ): List<DirectPocketLine> {
         val entries = pocketEntryCenters(rect, ballRadius)
+        val validCue = cueBall?.takeIf { dist(it, ball) > ballRadius * SELF_BALL_IGNORE_FACTOR }
         val otherBalls = obstacles.filter { dist(it, ball) > ballRadius * SELF_BALL_IGNORE_FACTOR }
+        val otherForCue = if (validCue != null) {
+            filterOtherBalls(obstacles, validCue, ball, ballRadius)
+        } else {
+            otherBalls
+        }
         val clearance = ballRadius * BALL_CLEARANCE_FACTOR
+        val tightClearance = ballRadius * BALL_TIGHT_FACTOR
+        val railMargin = ballRadius * 0.55f
         val out = ArrayList<DirectPocketLine>(entries.size)
 
         for (i in entries.indices) {
             val entry = entries[i]
+            val cutDeg = validCue?.let { cutAngle(it, ball, entry) }
+            val ghost = if (validCue != null && cutDeg != null && cutDeg <= MAX_PLAYABLE_CUT_DEG) {
+                ghostBall(ball, entry, ballRadius)
+            } else {
+                null
+            }
 
-            // 1. Check ball obstructions first (closest blocker along the shot ray)
-            val blocker = findFirstBlockingBall(ball, entry, otherBalls, clearance)
+            var cueBlocked = false
+            var cueBlockPt: PointF2? = null
+            var cueBlockerCenter: PointF2? = null
+            if (validCue != null && ghost != null) {
+                val ghostOutOfBounds = ghost.x < rect.left + railMargin || ghost.x > rect.right - railMargin ||
+                    ghost.y < rect.top + railMargin || ghost.y > rect.bottom - railMargin
+                if (ghostOutOfBounds) {
+                    cueBlocked = true
+                    cueBlockPt = ghost
+                } else {
+                    val cueHit = findFirstBlockingBallHit(validCue, ghost, otherForCue, clearance)
+                    if (cueHit != null) {
+                        cueBlocked = true
+                        cueBlockPt = cueHit.impactPoint
+                        cueBlockerCenter = cueHit.blockerCenter
+                    }
+                }
+            }
+
+            // 1. Check ball obstructions along object -> pocket
+            val blocker = findFirstBlockingBallHit(ball, entry, otherBalls, clearance)
             if (blocker != null) {
                 out.add(
                     DirectPocketLine(
                         pocketIndex = i,
                         entry = entry,
                         blockReason = ShotBlockReason.OBSTRUCTED_BY_BALL,
-                        blockPoint = blocker
+                        blockPoint = blocker.impactPoint,
+                        blockingBallCenter = blocker.blockerCenter,
+                        cutAngleDeg = cutDeg,
+                        ghostBall = ghost,
+                        cueBlocked = cueBlocked,
+                        cueBlockPoint = cueBlockPt,
+                        cueBlockingBallCenter = cueBlockerCenter
                     )
                 )
                 continue
             }
 
-            // 2. Check rail / pocket-jaw collision
-            val railBlock = findRailBlockPoint(ball, entry, i, entries, ballRadius)
+            // 2. Check pocket-jaw / rail collision
+            val railBlock = findRailBlockPoint(ball, entry, i, entries, rect, ballRadius)
             if (railBlock != null) {
                 out.add(
                     DirectPocketLine(
                         pocketIndex = i,
                         entry = entry,
                         blockReason = ShotBlockReason.HITS_RAIL,
-                        blockPoint = railBlock
+                        blockPoint = railBlock,
+                        cutAngleDeg = cutDeg,
+                        ghostBall = ghost,
+                        cueBlocked = cueBlocked,
+                        cueBlockPoint = cueBlockPt,
+                        cueBlockingBallCenter = cueBlockerCenter
                     )
                 )
                 continue
             }
 
-            out.add(DirectPocketLine(pocketIndex = i, entry = entry, blockReason = ShotBlockReason.CLEAR))
+            // 3. Check tight squeeze (clear, but within 2.00R..2.28R of another ball)
+            val tightObj = findTightSqueezeBall(ball, entry, otherBalls, clearance, tightClearance)
+            val tightCue = if (validCue != null && ghost != null && !cueBlocked) {
+                findTightSqueezeBall(validCue, ghost, otherForCue, clearance, tightClearance)
+            } else {
+                null
+            }
+            val tightBall = tightObj ?: tightCue
+
+            out.add(
+                DirectPocketLine(
+                    pocketIndex = i,
+                    entry = entry,
+                    blockReason = ShotBlockReason.CLEAR,
+                    isTightSqueeze = tightBall != null,
+                    tightBallCenter = tightBall,
+                    cutAngleDeg = cutDeg,
+                    ghostBall = ghost,
+                    cueBlocked = cueBlocked,
+                    cueBlockPoint = cueBlockPt,
+                    cueBlockingBallCenter = cueBlockerCenter
+                )
+            )
         }
         return out
     }
 
     /**
      * Evaluate all 1-rail bank pocket lines from [ball] to the pocket entry holes, flagging
-     * any bank line that hits a pocket mouth on the bounce rail, enters a side pocket at an
-     * unmakeable shallow angle, or is obstructed by another ball on either leg.
+     * any bank line that hits a pocket mouth on the bounce rail, clips a pocket jaw, or is
+     * obstructed by another ball on either leg (plus optional cue-ball cut/obstruction check).
      */
     fun evaluateBankPocketLines(
         ball: PointF2,
         rect: Rect4,
         ballRadius: Float,
-        obstacles: List<PointF2> = emptyList()
+        obstacles: List<PointF2> = emptyList(),
+        cueBall: PointF2? = null
     ): List<EvaluatedBankPocketLine> {
         val entries = pocketEntryCenters(rect, ballRadius)
         val pockets = pocketCenters(rect)
         val banks = bankPocketLines(ball, rect, ballRadius)
+        val validCue = cueBall?.takeIf { dist(it, ball) > ballRadius * SELF_BALL_IGNORE_FACTOR }
         val otherBalls = obstacles.filter { dist(it, ball) > ballRadius * SELF_BALL_IGNORE_FACTOR }
+        val otherForCue = if (validCue != null) {
+            filterOtherBalls(obstacles, validCue, ball, ballRadius)
+        } else {
+            otherBalls
+        }
         val clearance = ballRadius * BALL_CLEARANCE_FACTOR
+        val tightClearance = ballRadius * BALL_TIGHT_FACTOR
+        val play = rect.inset(ballRadius * 0.55f)
         val out = ArrayList<EvaluatedBankPocketLine>(banks.size)
 
         for (b in banks) {
             val entry = entries[b.pocketIndex]
+            val cutDeg = validCue?.let { cutAngle(it, ball, b.railHit) }
+            val ghost = if (validCue != null && cutDeg != null && cutDeg <= MAX_PLAYABLE_CUT_DEG) {
+                ghostBall(ball, b.railHit, ballRadius)
+            } else {
+                null
+            }
+            val cueBlocked = if (validCue != null && ghost != null) {
+                !play.contains(ghost) || findFirstBlockingBallHit(validCue, ghost, otherForCue, clearance) != null
+            } else {
+                false
+            }
 
             // Leg 1: ball -> railHit ball obstruction
-            val leg1Blocker = findFirstBlockingBall(ball, b.railHit, otherBalls, clearance)
+            val leg1Blocker = findFirstBlockingBallHit(ball, b.railHit, otherBalls, clearance)
             if (leg1Blocker != null) {
-                out.add(EvaluatedBankPocketLine(b, entry, ShotBlockReason.OBSTRUCTED_BY_BALL, leg1Blocker))
+                out.add(
+                    EvaluatedBankPocketLine(
+                        bank = b,
+                        entry = entry,
+                        blockReason = ShotBlockReason.OBSTRUCTED_BY_BALL,
+                        blockPoint = leg1Blocker.impactPoint,
+                        blockingBallCenter = leg1Blocker.blockerCenter,
+                        cutAngleDeg = cutDeg,
+                        ghostBall = ghost,
+                        cueBlocked = cueBlocked
+                    )
+                )
                 continue
             }
 
             // Bounce point lands in a pocket mouth (won't bounce off flat cushion)
             val hitsPocketMouth = pockets.any { dist(b.railHit, it) < ballRadius * 2.15f }
             if (hitsPocketMouth) {
-                out.add(EvaluatedBankPocketLine(b, entry, ShotBlockReason.HITS_RAIL, b.railHit))
+                out.add(
+                    EvaluatedBankPocketLine(
+                        bank = b,
+                        entry = entry,
+                        blockReason = ShotBlockReason.HITS_RAIL,
+                        blockPoint = b.railHit,
+                        cutAngleDeg = cutDeg,
+                        ghostBall = ghost,
+                        cueBlocked = cueBlocked
+                    )
+                )
                 continue
             }
 
             // Leg 2: railHit -> entry ball obstruction
-            val leg2Blocker = findFirstBlockingBall(b.railHit, entry, otherBalls, clearance)
+            val leg2Blocker = findFirstBlockingBallHit(b.railHit, entry, otherBalls, clearance)
             if (leg2Blocker != null) {
-                out.add(EvaluatedBankPocketLine(b, entry, ShotBlockReason.OBSTRUCTED_BY_BALL, leg2Blocker))
+                out.add(
+                    EvaluatedBankPocketLine(
+                        bank = b,
+                        entry = entry,
+                        blockReason = ShotBlockReason.OBSTRUCTED_BY_BALL,
+                        blockPoint = leg2Blocker.impactPoint,
+                        blockingBallCenter = leg2Blocker.blockerCenter,
+                        cutAngleDeg = cutDeg,
+                        ghostBall = ghost,
+                        cueBlocked = cueBlocked
+                    )
+                )
                 continue
             }
 
-            // Leg 2: side-pocket jaw angle / rail clip check
-            val railBlock = findRailBlockPoint(b.railHit, entry, b.pocketIndex, entries, ballRadius)
+            // Leg 2: pocket-jaw / rail clip check
+            val railBlock = findRailBlockPoint(b.railHit, entry, b.pocketIndex, entries, rect, ballRadius)
             if (railBlock != null) {
-                out.add(EvaluatedBankPocketLine(b, entry, ShotBlockReason.HITS_RAIL, railBlock))
+                out.add(
+                    EvaluatedBankPocketLine(
+                        bank = b,
+                        entry = entry,
+                        blockReason = ShotBlockReason.HITS_RAIL,
+                        blockPoint = railBlock,
+                        cutAngleDeg = cutDeg,
+                        ghostBall = ghost,
+                        cueBlocked = cueBlocked
+                    )
+                )
                 continue
             }
 
-            out.add(EvaluatedBankPocketLine(b, entry, ShotBlockReason.CLEAR))
+            val tightBall = findTightSqueezeBall(ball, b.railHit, otherBalls, clearance, tightClearance)
+                ?: findTightSqueezeBall(b.railHit, entry, otherBalls, clearance, tightClearance)
+
+            out.add(
+                EvaluatedBankPocketLine(
+                    bank = b,
+                    entry = entry,
+                    blockReason = ShotBlockReason.CLEAR,
+                    isTightSqueeze = tightBall != null,
+                    tightBallCenter = tightBall,
+                    cutAngleDeg = cutDeg,
+                    ghostBall = ghost,
+                    cueBlocked = cueBlocked
+                )
+            )
         }
         return out
     }
 
-    private fun findFirstBlockingBall(
+    /**
+     * Swept ray-circle collision query: returns the first obstacle hit along [start]..[end]
+     * together with the exact impact point where the moving ball's center first reaches
+     * distance [clearance] from the obstacle center.
+     */
+    private fun findFirstBlockingBallHit(
         start: PointF2,
         end: PointF2,
         obstacles: List<PointF2>,
         clearance: Float
+    ): BallCollisionHit? {
+        val abx = end.x - start.x
+        val aby = end.y - start.y
+        val lenSq = abx * abx + aby * aby
+        if (lenSq < 1e-4f) return null
+        val segLen = sqrt(lenSq)
+        val ux = abx / segLen
+        val uy = aby / segLen
+        val clearSq = clearance * clearance
+
+        var bestImpactDist = Float.POSITIVE_INFINITY
+        var bestHit: BallCollisionHit? = null
+
+        for (obs in obstacles) {
+            val ox = obs.x - start.x
+            val oy = obs.y - start.y
+            val proj = ox * ux + oy * uy
+            if (proj <= segLen * 0.02f || proj > segLen * 1.04f) continue
+
+            val clampedProj = proj.coerceIn(0f, segLen)
+            val cx = start.x + ux * clampedProj
+            val cy = start.y + uy * clampedProj
+            val dx = obs.x - cx
+            val dy = obs.y - cy
+            val perpSq = dx * dx + dy * dy
+            if (perpSq >= clearSq) continue
+
+            // Exact swept contact distance along the shot ray
+            val backOff = sqrt((clearSq - perpSq).coerceAtLeast(0f))
+            val impactDist = (proj - backOff).coerceIn(0f, segLen)
+            if (impactDist < bestImpactDist) {
+                bestImpactDist = impactDist
+                bestHit = BallCollisionHit(
+                    impactPoint = PointF2(start.x + ux * impactDist, start.y + uy * impactDist),
+                    blockerCenter = obs
+                )
+            }
+        }
+        return bestHit
+    }
+
+    private fun findTightSqueezeBall(
+        start: PointF2,
+        end: PointF2,
+        obstacles: List<PointF2>,
+        minClearance: Float,
+        tightClearance: Float
     ): PointF2? {
         val abx = end.x - start.x
         val aby = end.y - start.y
         val lenSq = abx * abx + aby * aby
         if (lenSq < 1e-4f) return null
 
-        var bestT = Float.POSITIVE_INFINITY
-        var bestObs: PointF2? = null
+        var tightestDist = tightClearance
+        var tightestObs: PointF2? = null
         for (obs in obstacles) {
             val rawT = ((obs.x - start.x) * abx + (obs.y - start.y) * aby) / lenSq
-            if (rawT <= 0.02f || rawT > 1.04f) continue
+            if (rawT <= 0.02f || rawT > 1.02f) continue
             val t = rawT.coerceIn(0f, 1f)
             val cx = start.x + abx * t
             val cy = start.y + aby * t
-            if (hypot(obs.x - cx, obs.y - cy) < clearance && rawT < bestT) {
-                bestT = rawT
-                bestObs = obs
+            val d = hypot(obs.x - cx, obs.y - cy)
+            if (d >= minClearance && d < tightestDist) {
+                tightestDist = d
+                tightestObs = obs
             }
         }
-        return bestObs
+        return tightestObs
     }
 
     /**
-     * Checks whether a straight shot from [start] to pocket [entry] will hit a cushion rail
-     * or pocket jaw before dropping cleanly into the pocket.
+     * Checks whether a straight shot from [start] to pocket [entry] will clip a cushion jaw
+     * knuckle or an intermediate side-pocket jaw before dropping cleanly into the pocket.
      */
     private fun findRailBlockPoint(
         start: PointF2,
         entry: PointF2,
         pocketIndex: Int,
         entries: List<PointF2>,
+        rect: Rect4,
         ballRadius: Float
     ): PointF2? {
         val dx = entry.x - start.x
@@ -556,26 +847,25 @@ object PoolAimGeometry {
         val segLen = hypot(dx, dy)
         if (segLen <= ballRadius * 2.2f) return null
 
-        // 1. Side pockets (P1 top-middle, P4 bottom-middle): shallow approach clips the near/far jaw
-        if (pocketIndex == 1 || pocketIndex == 4) {
-            val angleFromRailDeg = Math.toDegrees(
-                kotlin.math.atan2(kotlin.math.abs(dy).toDouble(), kotlin.math.abs(dx).toDouble())
-            ).toFloat()
-            if (angleFromRailDeg < SIDE_POCKET_MIN_ANGLE_DEG) {
-                val jawSign = if (start.x < entry.x) -1f else 1f
-                return PointF2(entry.x + jawSign * ballRadius * 1.5f, entry.y)
-            }
-            return null
+        // 1. Check swept-circle clearance past BOTH pocket jaw knuckles
+        val (jawA, jawB) = pocketJawKnuckles(rect, ballRadius, pocketIndex)
+        val jawClearance = ballRadius * 0.98f
+        val dA = pointToSegmentDistance(jawA, start, entry)
+        val dB = pointToSegmentDistance(jawB, start, entry)
+        if (dA < jawClearance || dB < jawClearance) {
+            return if (dA <= dB) jawA else jawB
         }
 
         // 2. Corner pockets (P0, P2, P3, P5): check if a rail-frozen shot rolls across the
         //    intermediate side-pocket opening on the same long rail (clips the middle jaw)
-        val sameRailSideIdx = if (pocketIndex == 0 || pocketIndex == 2) 1 else 4
-        val sideEntry = entries[sameRailSideIdx]
-        val crossesMidX = (start.x < sideEntry.x - ballRadius * 1.5f && entry.x > sideEntry.x) ||
-            (start.x > sideEntry.x + ballRadius * 1.5f && entry.x < sideEntry.x)
-        if (crossesMidX && pointToSegmentDistance(sideEntry, start, entry) < ballRadius * 1.12f) {
-            return sideEntry
+        if (pocketIndex != 1 && pocketIndex != 4) {
+            val sameRailSideIdx = if (pocketIndex == 0 || pocketIndex == 2) 1 else 4
+            val sideEntry = entries[sameRailSideIdx]
+            val crossesMidX = (start.x < sideEntry.x - ballRadius * 1.5f && entry.x > sideEntry.x) ||
+                (start.x > sideEntry.x + ballRadius * 1.5f && entry.x < sideEntry.x)
+            if (crossesMidX && pointToSegmentDistance(sideEntry, start, entry) < ballRadius * 1.12f) {
+                return sideEntry
+            }
         }
 
         return null
@@ -624,8 +914,8 @@ object PoolAimGeometry {
     }
 
     /**
-     * Automatic 1-rail clear bank fallback: mirrors each pocket across the 4 inset rails
-     * to find the easiest unobstructed 1-rail bank (`cue -> ghost`, `obj -> railHit`, `railHit -> pocket`).
+     * Automatic 1-rail clear bank fallback: mirrors each pocket entry across the 4 inset rails
+     * to find the easiest unobstructed 1-rail bank (`cue -> ghost`, `obj -> railHit`, `railHit -> entry`).
      */
     fun bestClearBankPocket(
         cue: PointF2,
@@ -636,25 +926,27 @@ object PoolAimGeometry {
         maxCut: Float = 72f
     ): Triple<Int, PointF2, Float>? {
         val otherBalls = filterOtherBalls(obstacles, cue, obj, ballRadius)
-        val clearance = ballRadius * 2.05f
+        val clearance = ballRadius * BALL_CLEARANCE_FACTOR
         val play = rect.inset(ballRadius)
+        val entries = pocketEntryCenters(rect, ballRadius)
         val pockets = pocketCenters(rect)
 
         var best: Triple<Int, PointF2, Float>? = null
 
-        for (i in pockets.indices) {
-            val pocket = pockets[i]
-            // Mirror pocket across all 4 inset cushion planes
+        for (i in entries.indices) {
+            val entry = entries[i]
+            // Mirror pocket entry across all 4 inset cushion planes
             val mirrors = listOf(
-                PointF2(pocket.x, 2f * play.top - pocket.y) to 0,    // top rail
-                PointF2(pocket.x, 2f * play.bottom - pocket.y) to 1, // bottom rail
-                PointF2(2f * play.left - pocket.x, pocket.y) to 2,   // left rail
-                PointF2(2f * play.right - pocket.x, pocket.y) to 3   // right rail
+                PointF2(entry.x, 2f * play.top - entry.y) to 0,    // top rail
+                PointF2(entry.x, 2f * play.bottom - entry.y) to 1, // bottom rail
+                PointF2(2f * play.left - entry.x, entry.y) to 2,   // left rail
+                PointF2(2f * play.right - entry.x, entry.y) to 3   // right rail
             )
             for ((mirrored, railId) in mirrors) {
                 val railHit = intersectRail(obj, mirrored, play, railId) ?: continue
-                // Skip degenerate bounces right inside a pocket mouth
-                if (dist(railHit, pocket) < ballRadius * 3f || dist(obj, railHit) < ballRadius * 2f) continue
+                // Skip degenerate bounces right inside any pocket mouth
+                if (pockets.any { dist(railHit, it) < ballRadius * 2.15f }) continue
+                if (dist(railHit, entry) < ballRadius * 2.5f || dist(obj, railHit) < ballRadius * 1.5f) continue
 
                 val angle = cutAngle(cue, obj, railHit)
                 if (angle > maxCut) continue
@@ -662,12 +954,87 @@ object PoolAimGeometry {
                 val ghost = ghostBall(obj, railHit, ballRadius)
                 if (!play.contains(ghost)) continue
 
+                if (findRailBlockPoint(railHit, entry, i, entries, rect, ballRadius) != null) continue
                 if (!isPathClear(cue, ghost, otherBalls, clearance)) continue
                 if (!isPathClear(obj, railHit, otherBalls, clearance)) continue
-                if (!isPathClear(railHit, pocket, otherBalls, clearance)) continue
+                if (!isPathClear(railHit, entry, otherBalls, clearance)) continue
 
                 if (best == null || angle < best.third) {
                     best = Triple(i, railHit, angle)
+                }
+            }
+        }
+        return best
+    }
+
+    /**
+     * 1-rail cue-ball kick shot finder: when the cue ball is snookered from hitting [obj]'s
+     * ghost ball directly, mirrors each clear pocket's ghost ball across the 4 inset cushion
+     * planes to find the cleanest cushion-first kick (`cue -> railHit -> ghost -> obj -> entry`).
+     */
+    fun computeBestKickShot(
+        cue: PointF2,
+        obj: PointF2,
+        rect: Rect4,
+        ballRadius: Float,
+        obstacles: List<PointF2>,
+        maxCut: Float = 75f
+    ): KickShotInfo? {
+        if (dist(cue, obj) <= ballRadius * SELF_BALL_IGNORE_FACTOR) return null
+        val otherBalls = filterOtherBalls(obstacles, cue, obj, ballRadius)
+        val clearance = ballRadius * BALL_CLEARANCE_FACTOR
+        val play = rect.inset(ballRadius)
+        val entries = pocketEntryCenters(rect, ballRadius)
+        val pockets = pocketCenters(rect)
+        val railMargin = ballRadius * 0.55f
+
+        var best: KickShotInfo? = null
+        var bestScore = Float.POSITIVE_INFINITY
+
+        for (i in entries.indices) {
+            val entry = entries[i]
+            if (dist(obj, entry) <= 2f * ballRadius) continue
+            if (findRailBlockPoint(obj, entry, i, entries, rect, ballRadius) != null) continue
+            if (!isPathClear(obj, entry, otherBalls, clearance)) continue
+
+            val ghost = ghostBall(obj, entry, ballRadius)
+            if (ghost.x < rect.left + railMargin || ghost.x > rect.right - railMargin ||
+                ghost.y < rect.top + railMargin || ghost.y > rect.bottom - railMargin
+            ) {
+                continue
+            }
+
+            // Mirror ghost ball across all 4 inset cushion planes
+            val mirrors = listOf(
+                PointF2(ghost.x, 2f * play.top - ghost.y) to 0,
+                PointF2(ghost.x, 2f * play.bottom - ghost.y) to 1,
+                PointF2(2f * play.left - ghost.x, ghost.y) to 2,
+                PointF2(2f * play.right - ghost.x, ghost.y) to 3
+            )
+            for ((mirrored, railId) in mirrors) {
+                val railHit = intersectRail(cue, mirrored, play, railId) ?: continue
+                if (pockets.any { dist(railHit, it) < ballRadius * 2.15f }) continue
+                if (dist(cue, railHit) < ballRadius * 1.5f || dist(railHit, ghost) < ballRadius * 1.5f) continue
+
+                val angle = cutAngle(railHit, obj, entry)
+                if (angle > maxCut) continue
+
+                // Make sure neither leg hits another ball (and leg 1 doesn't prematurely clip obj)
+                if (!isPathClear(cue, railHit, otherBalls + obj, clearance)) continue
+                if (!isPathClear(railHit, ghost, otherBalls, clearance)) continue
+
+                val totalLen = dist(cue, railHit) + dist(railHit, ghost) + dist(obj, entry)
+                val score = angle * 1.4f + (totalLen / rect.width) * 20f
+                if (score < bestScore) {
+                    bestScore = score
+                    best = KickShotInfo(
+                        pocketIndex = i,
+                        pocketEntry = entry,
+                        ghostBall = ghost,
+                        railHit = railHit,
+                        cutAngleDeg = angle,
+                        totalLength = totalLen
+                    )
                 }
             }
         }
@@ -754,9 +1121,9 @@ object PoolAimGeometry {
 
     /**
      * Compute full ghost-ball + cut-angle + difficulty + deflection readout for `cue -> obj`:
-     * 1. Finds the easiest obstruction-free direct pocket (`bestClearPocket`).
-     * 2. If all direct pockets are blocked by obstacles, falls back to an obstruction-free
-     *    1-rail bank shot (`bestClearBankPocket`).
+     * 1. Finds the easiest obstruction-free direct pocket (`bestClearPocket`), targeting exact entry gates.
+     * 2. If all direct pockets are blocked, falls back to an obstruction-free 1-rail bank (`bestClearBankPocket`).
+     * 3. If the cue ball is snookered from hitting `obj` directly, falls back to a 1-rail kick (`computeBestKickShot`).
      */
     fun computeGhostShot(
         cue: PointF2,
@@ -764,53 +1131,81 @@ object PoolAimGeometry {
         rect: Rect4,
         ballRadius: Float,
         obstacles: List<PointF2> = emptyList(),
-        maxCut: Float = 80f
+        maxCut: Float = MAX_PLAYABLE_CUT_DEG,
+        allowKickFallback: Boolean = true
     ): GhostShotInfo? {
-        if (dist(cue, obj) < 1f) return null
+        if (dist(cue, obj) < ballRadius * SELF_BALL_IGNORE_FACTOR) return null
+        val entries = pocketEntryCenters(rect, ballRadius)
 
         val direct = bestClearPocket(cue, obj, rect, ballRadius, obstacles, maxCut)
         if (direct != null) {
             val (idx, angle) = direct
-            val pocket = pocketCenters(rect)[idx]
-            val ghost = ghostBall(obj, pocket, ballRadius)
-            val totalLen = dist(cue, obj) + dist(obj, pocket)
+            val entry = entries[idx]
+            val ghost = ghostBall(obj, entry, ballRadius)
+            val totalLen = dist(cue, obj) + dist(obj, entry)
             val diff = difficulty(angle, totalLen, rect.width)
-            val (deflectEnd, scratch) = computeCueDeflection(cue, obj, ghost, pocket, rect, ballRadius)
+            val (deflectEnd, scratch) = computeCueDeflection(cue, obj, ghost, entry, rect, ballRadius)
             return GhostShotInfo(
                 pocketIndex = idx,
-                pocket = pocket,
+                pocket = entry,
                 ghostBall = ghost,
                 cutAngleDeg = angle,
                 totalLength = totalLen,
                 difficulty = diff,
                 isClear = true,
                 bankRailHit = null,
+                kickRailHit = null,
                 cueDeflectionEnd = deflectEnd,
                 scratchRisk = scratch
             )
         }
 
-        // Fallback: check unobstructed 1-rail bank shots
+        // Fallback 1: check unobstructed 1-rail bank shots
         val bank = bestClearBankPocket(cue, obj, rect, ballRadius, obstacles)
         if (bank != null) {
             val (idx, railHit, angle) = bank
-            val pocket = pocketCenters(rect)[idx]
+            val entry = entries[idx]
             val ghost = ghostBall(obj, railHit, ballRadius)
-            val totalLen = dist(cue, obj) + dist(obj, railHit) + dist(railHit, pocket)
+            val totalLen = dist(cue, obj) + dist(obj, railHit) + dist(railHit, entry)
             val diff = difficulty(angle + 15f, totalLen, rect.width)
             val (deflectEnd, scratch) = computeCueDeflection(cue, obj, ghost, railHit, rect, ballRadius)
             return GhostShotInfo(
                 pocketIndex = idx,
-                pocket = pocket,
+                pocket = entry,
                 ghostBall = ghost,
                 cutAngleDeg = angle,
                 totalLength = totalLen,
                 difficulty = diff,
                 isClear = true,
                 bankRailHit = railHit,
+                kickRailHit = null,
                 cueDeflectionEnd = deflectEnd,
                 scratchRisk = scratch
             )
+        }
+
+        // Fallback 2: 1-rail cue-ball kick shot when cue is snookered
+        if (allowKickFallback) {
+            val kick = computeBestKickShot(cue, obj, rect, ballRadius, obstacles)
+            if (kick != null) {
+                val diff = difficulty(kick.cutAngleDeg + 20f, kick.totalLength, rect.width)
+                val (deflectEnd, scratch) = computeCueDeflection(
+                    kick.railHit, obj, kick.ghostBall, kick.pocketEntry, rect, ballRadius
+                )
+                return GhostShotInfo(
+                    pocketIndex = kick.pocketIndex,
+                    pocket = kick.pocketEntry,
+                    ghostBall = kick.ghostBall,
+                    cutAngleDeg = kick.cutAngleDeg,
+                    totalLength = kick.totalLength,
+                    difficulty = diff,
+                    isClear = true,
+                    bankRailHit = null,
+                    kickRailHit = kick.railHit,
+                    cueDeflectionEnd = deflectEnd,
+                    scratchRisk = scratch
+                )
+            }
         }
 
         return null
@@ -822,7 +1217,8 @@ object PoolAimGeometry {
         obj: PointF2,
         ballRadius: Float
     ): List<PointF2> = obstacles.filter {
-        dist(it, cue) > ballRadius * 2.1f && dist(it, obj) > ballRadius * 2.1f
+        dist(it, cue) > ballRadius * SELF_BALL_IGNORE_FACTOR &&
+            dist(it, obj) > ballRadius * SELF_BALL_IGNORE_FACTOR
     }
 
     fun pathLength(segments: List<Segment>): Float {
