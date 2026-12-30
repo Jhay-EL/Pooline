@@ -53,19 +53,29 @@ object RawScreencapParser {
         val boxFilter = srcW.toFloat() / outW.toFloat() >= 1.5f && srcH.toFloat() / outH.toFloat() >= 1.5f
 
         for (y in 0 until outH) {
-            val sy0 = ((y + 0.5f) * srcH / outH).toInt().coerceIn(0, srcH - 1)
-            val sy1 = (sy0 + 1).coerceAtMost(srcH - 1)
             val dstRow = y * outW
-            for (x in 0 until outW) {
-                val sx0 = ((x + 0.5f) * srcW / outW).toInt().coerceIn(0, srcW - 1)
-                if (!boxFilter) {
-                    pixels[dstRow + x] = readArgb(raw, headerOffset + sy0 * rowBytes + sx0 * bpp, format)
-                } else {
+            if (!boxFilter) {
+                val sy0 = ((y + 0.5f) * srcH / outH).toInt().coerceIn(0, srcH - 1)
+                val srcRowOff = headerOffset + sy0 * rowBytes
+                for (x in 0 until outW) {
+                    val sx0 = ((x + 0.5f) * srcW / outW).toInt().coerceIn(0, srcW - 1)
+                    pixels[dstRow + x] = readArgb(raw, srcRowOff + sx0 * bpp, format)
+                }
+            } else {
+                // Center-aligned 2x2 box filter so downscaled ball centers have zero directional shift
+                val fyCenter = (y + 0.5f) * srcH / outH - 0.5f
+                val sy0 = fyCenter.toInt().coerceIn(0, srcH - 1)
+                val sy1 = (sy0 + 1).coerceAtMost(srcH - 1)
+                val row0 = headerOffset + sy0 * rowBytes
+                val row1 = headerOffset + sy1 * rowBytes
+                for (x in 0 until outW) {
+                    val fxCenter = (x + 0.5f) * srcW / outW - 0.5f
+                    val sx0 = fxCenter.toInt().coerceIn(0, srcW - 1)
                     val sx1 = (sx0 + 1).coerceAtMost(srcW - 1)
-                    val p00 = readArgb(raw, headerOffset + sy0 * rowBytes + sx0 * bpp, format)
-                    val p10 = readArgb(raw, headerOffset + sy0 * rowBytes + sx1 * bpp, format)
-                    val p01 = readArgb(raw, headerOffset + sy1 * rowBytes + sx0 * bpp, format)
-                    val p11 = readArgb(raw, headerOffset + sy1 * rowBytes + sx1 * bpp, format)
+                    val p00 = readArgb(raw, row0 + sx0 * bpp, format)
+                    val p10 = readArgb(raw, row0 + sx1 * bpp, format)
+                    val p01 = readArgb(raw, row1 + sx0 * bpp, format)
+                    val p11 = readArgb(raw, row1 + sx1 * bpp, format)
                     val r = (((p00 ushr 16) and 0xFF) + ((p10 ushr 16) and 0xFF) +
                         ((p01 ushr 16) and 0xFF) + ((p11 ushr 16) and 0xFF)) ushr 2
                     val g = (((p00 ushr 8) and 0xFF) + ((p10 ushr 8) and 0xFF) +
