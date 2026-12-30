@@ -15,9 +15,10 @@ import com.example.pooline.core.PoolAimFlags
 import com.example.pooline.core.PoolAimSettings
 import com.example.pooline.core.PoolAimTheme
 import com.example.pooline.core.PoolAimThemes
+import kotlin.math.roundToInt
 
 /**
- * Clean dark glassmorphic settings drawer for Pooline Pocket Lines.
+ * Clean dark glassmorphic settings drawer for Pooline Pocket Lines & Ghost-Ball aiming.
  */
 class PoolAimPanelView(
     context: Context,
@@ -26,6 +27,7 @@ class PoolAimPanelView(
     private val onFlagsChanged: (PoolAimFlags) -> Unit,
     private val onThicknessChanged: (Int) -> Unit,
     private val onOpacityChanged: (Float) -> Unit,
+    private val onBallRadiusRatioChanged: (Float) -> Unit,
     private val onThemeSelected: (PoolAimTheme) -> Unit,
     private val onPickBall: () -> Unit,
     private val onToggleLock: () -> Unit,
@@ -43,6 +45,7 @@ class PoolAimPanelView(
     private val switches = LinkedHashMap<String, Switch>()
     private lateinit var thickSeek: SeekBar
     private lateinit var opacitySeek: SeekBar
+    private lateinit var ballSizeSeek: SeekBar
     private lateinit var lockButton: TextView
 
     init {
@@ -84,21 +87,30 @@ class PoolAimPanelView(
         container.addView(header)
 
         // Toggles
-        container.addView(sectionLabel("POCKET LINES"))
+        container.addView(sectionLabel("SHOT GUIDES"))
         addToggleRow(container, "lines", "Show pocket lines", flags.lines) { flags = flags.copy(lines = it) }
-        addToggleRow(container, "redline", "🔴 Redline blocked / rail shots", flags.redline) { flags = flags.copy(redline = it) }
+        addToggleRow(container, "ghost", "👻 Ghost ball & deflection", flags.ghost) { flags = flags.copy(ghost = it) }
+        addToggleRow(container, "single", "✨ Focus best shot", flags.single) { flags = flags.copy(single = it) }
+        addToggleRow(container, "redline", "🔴 Redline / amber warnings", flags.redline) { flags = flags.copy(redline = it) }
         addToggleRow(container, "bank", "Bank shot pocket lines", flags.bank) { flags = flags.copy(bank = it) }
+        addToggleRow(container, "kick", "⚡ 1-rail kick fallback", flags.kick) { flags = flags.copy(kick = it) }
         addToggleRow(container, "snap", "🎯 1-shot Shizuku table scan", flags.snap) { flags = flags.copy(snap = it) }
         addToggleRow(container, "hud", "Top status pill", flags.hud) { flags = flags.copy(hud = it) }
         addToggleRow(container, "animate", "Animated flow pulses", flags.animate) { flags = flags.copy(animate = it) }
 
         // Sliders
-        container.addView(sectionLabel("APPEARANCE"))
+        container.addView(sectionLabel("APPEARANCE & CALIBRATION"))
         thickSeek = addSliderRow(container, "Line thickness", 1, 10, initialSettings.lineThickness) {
             onThicknessChanged(it)
         }
         opacitySeek = addSliderRow(container, "Overlay opacity", 30, 100, (initialSettings.overlayOpacity * 100).toInt()) {
             onOpacityChanged((it / 100f).coerceIn(0.3f, 1.0f))
+        }
+        val minBallTicks = (PoolAimSettings.MIN_BALL_RADIUS_RATIO * 10000f).roundToInt()
+        val maxBallTicks = (PoolAimSettings.MAX_BALL_RADIUS_RATIO * 10000f).roundToInt()
+        val curBallTicks = (initialSettings.ballRadiusRatio * 10000f).roundToInt().coerceIn(minBallTicks, maxBallTicks)
+        ballSizeSeek = addSliderRow(container, "Ball ring size", minBallTicks, maxBallTicks, curBallTicks) {
+            onBallRadiusRatioChanged(it / 10000f)
         }
 
         // Theme Swatches
@@ -140,7 +152,7 @@ class PoolAimPanelView(
         )
 
         val footer = TextView(context).apply {
-            text = "Passive Pocket Lines · no screen reading · no network"
+            text = "Passive Pocket Lines · 1-shot Shizuku · offline only"
             textSize = 10.5f
             setTextColor(Color.rgb(100, 116, 139))
             setPadding(0, (8 * density).toInt(), 0, 0)
@@ -154,13 +166,20 @@ class PoolAimPanelView(
         flags = settings.flags
         locked = isLocked
         switches["lines"]?.isChecked = flags.lines
+        switches["ghost"]?.isChecked = flags.ghost
+        switches["single"]?.isChecked = flags.single
         switches["redline"]?.isChecked = flags.redline
         switches["bank"]?.isChecked = flags.bank
+        switches["kick"]?.isChecked = flags.kick
         switches["snap"]?.isChecked = flags.snap
         switches["hud"]?.isChecked = flags.hud
         switches["animate"]?.isChecked = flags.animate
         thickSeek.progress = (settings.lineThickness - 1).coerceIn(0, 9)
         opacitySeek.progress = ((settings.overlayOpacity * 100).toInt() - 30).coerceIn(0, 70)
+        val minBallTicks = (PoolAimSettings.MIN_BALL_RADIUS_RATIO * 10000f).roundToInt()
+        val maxBallTicks = (PoolAimSettings.MAX_BALL_RADIUS_RATIO * 10000f).roundToInt()
+        ballSizeSeek.progress = ((settings.ballRadiusRatio * 10000f).roundToInt() - minBallTicks)
+            .coerceIn(0, maxBallTicks - minBallTicks)
         lockButton.text = lockLabel(locked)
     }
 

@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -117,6 +118,7 @@ class PoolOverlayService : Service() {
     private var cleanPickSnapshot: ArgbFrame? = null
     private var detectedTableBalls: List<DetectedBall> = emptyList()
     private var lastScannedBalls: List<DetectedBall> = emptyList()
+    private var scanStale = false
     private var scanInProgress = false
 
     private val configFile: File
@@ -178,6 +180,7 @@ class PoolOverlayService : Service() {
         startGameWatchdog()
 
         if (shizukuReady) {
+            shizukuClient.warmUp()
             overlayView?.showToast("🎯 Shizuku 1-shot scan ready · Tap 🎯 to detect balls")
         } else if (wantShizukuScan) {
             overlayView?.showToast("Tap 🎯 to center (start & grant Shizuku for auto-scan)")
@@ -362,6 +365,7 @@ class PoolOverlayService : Service() {
             menuButton?.visibility = View.INVISIBLE
             pickButton?.visibility = View.INVISIBLE
             hideButton?.visibility = View.INVISIBLE
+            tableEditView?.visibility = View.INVISIBLE
         } else {
             val dockVis = if (overlayVisibleForGame) View.VISIBLE else View.GONE
             val linesVis = if (overlayVisibleForGame && !userHidden) View.VISIBLE else View.GONE
@@ -370,7 +374,28 @@ class PoolOverlayService : Service() {
             menuButton?.visibility = dockVis
             pickButton?.visibility = dockVis
             hideButton?.visibility = dockVis
+            tableEditView?.visibility = View.VISIBLE
         }
+    }
+
+    /**
+     * Waits [frames] Choreographer VSync ticks so SurfaceFlinger is guaranteed to composite
+     * the hidden overlay state cleanly on both 60 Hz and 120 Hz displays.
+     */
+    private fun waitFramesThen(frames: Int, action: () -> Unit) {
+        if (frames <= 0) {
+            action()
+            return
+        }
+        Choreographer.getInstance().postFrameCallback {
+            waitFramesThen(frames - 1, action)
+        }
+    }
+
+    private fun overlayOriginOnScreen(): Pair<Int, Int> {
+        val loc = IntArray(2)
+        overlayView?.getLocationOnScreen(loc)
+        return loc[0] to loc[1]
     }
 
     private fun tableRectInFrame(frame: ArgbFrame): Rect4? {
@@ -410,9 +435,9 @@ class PoolOverlayService : Service() {
         if (scanInProgress) return
         scanInProgress = true
 
-        // Hide overlay briefly so SurfaceFlinger composites 1 unobstructed table frame
+        // Hide overlay for 2 VSync frames so SurfaceFlinger composites 1 unobstructed table frame
         setOverlayTemporarilyHiddenForScan(true)
-        mainHandler.postDelayed({
+        waitFramesThen(2) {
             shizukuClient.captureOnce(maxEdge = 1280) { frame, err ->
                 setOverlayTemporarilyHiddenForScan(false)
                 if (frame == null) {
@@ -423,20 +448,70 @@ class PoolOverlayService : Service() {
                 val tableInFrame = tableRectInFrame(frame)
                 val sw = screenWidth
                 val sh = screenHeight
+                val radiusRatio = settings.ballRadiusRatio
                 if (tableInFrame == null) {
                     scanInProgress = false
                     onComplete(frame, emptyList(), null)
                     return@captureOnce
                 }
                 scanExecutor.execute {
-                    val balls = BallMagnetSnapper.scanTableBalls(frame, tableInFrame, sw, sh)
+                    val balls = BallMagnetSnapper.scanTableBalls(
+                        frame = frame,
+                        tableInFrame = tableInFrame,
+                        screenWidth = sw,
+                        screenHeight = sh,
+                        ballRadiusRatio = radiusRatio
+                    )
                     mainHandler.post {
                         scanInProgress = false
                         onComplete(frame, balls, null)
                     }
                 }
             }
-        }, 45L)
+        }
+    }
+
+    private fun autoAlignTableViaShizuku() {
+        val status = shizukuClient.getStatus()
+        if (status != ShizukuSnapshotClient.Status.READY) {
+            overlayView?.showToast("Start & grant Shizuku in Pooline to use Auto-Align")
+            return
+        }
+        if (scanInProgress) return
+        scanInProgress = true
+
+        setOverlayTemporarilyHiddenForScan(true)
+        waitFramesThen(2) {
+            shizukuClient.captureOnce(maxEdge = 1280) { frame, err ->
+                setOverlayTemporarilyHiddenForScan(false)
+                if (frame == null) {
+                    scanInProgress = false
+                    overlayView?.showToast(err ?: "Auto-Align capture failed")
+                    return@captureOnce
+                }
+                val sw = screenWidth
+                val sh = screenHeight
+                val hint = settings.tableRect
+                scanExecutor.execute {
+                    val detected = BallMagnetSnapper.detectTableRect(frame, sw, sh, hint)
+                    mainHandler.post {
+                        scanInProgress = false
+                        if (detected != null) {
+                            val clamped = clampRectToScreen(detected)
+                            settings = settings.copy(
+                                tableRect = clamped,
+                                marker = PoolAimGeometry.clampToRect(settings.marker, clamped)
+                            )
+                            tableEditView?.updateRect(clamped)
+                            syncAllViews()
+                            overlayView?.showToast("✨ Table auto-aligned to cushions ✔")
+                        } else {
+                            overlayView?.showToast("Felt bounds unclear — adjust grips manually")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun resolveTapPoint(tapPt: PointF2, allowSnap: Boolean): Pair<PointF2, Boolean> {
@@ -445,7 +520,7 @@ class PoolOverlayService : Service() {
         }
 
         // 1. Prefer an exact ball center from the 1-shot full-table scan
-        val maxSnapDist = (settings.tableRect.width * 0.0155f * 2.15f).coerceAtLeast(24f)
+        val maxSnapDist = (settings.ballRadius * 2.15f).coerceAtLeast(24f)
         var nearest: DetectedBall? = null
         var bestDist = maxSnapDist
         for (ball in detectedTableBalls) {
@@ -467,7 +542,8 @@ class PoolOverlayService : Service() {
             tableInFrame = tableInFrame,
             tapInScreen = tapPt,
             screenWidth = screenWidth,
-            screenHeight = screenHeight
+            screenHeight = screenHeight,
+            ballRadiusRatio = settings.ballRadiusRatio
         )
     }
 
@@ -634,6 +710,16 @@ class PoolOverlayService : Service() {
                 val raw = PointF2(settings.marker.x + dx * 0.5f, settings.marker.y + dy * 0.5f)
                 val clamped = PoolAimGeometry.clampToRect(raw, settings.tableRect)
                 settings = settings.copy(marker = clamped)
+                // Mark previous scan obstacles stale if marker is dragged far from any scanned ball
+                if (lastScannedBalls.isNotEmpty() && !scanStale) {
+                    val nearAnyScanned = lastScannedBalls.any {
+                        PoolAimGeometry.dist(it.center, clamped) <= settings.ballRadius * 1.85f
+                    }
+                    if (!nearAnyScanned) {
+                        scanStale = true
+                        overlayView?.scanStale = true
+                    }
+                }
                 params.x = (clamped.x - half).roundToInt()
                 params.y = (clamped.y - half).roundToInt()
                 safeUpdateLayout(view, params)
@@ -666,6 +752,8 @@ class PoolOverlayService : Service() {
             cleanPickSnapshot = snapshot
             detectedTableBalls = balls
             lastScannedBalls = balls
+            scanStale = false
+            overlayView?.scanStale = false
             overlayView?.scannedBalls = balls
             if (note != null) {
                 overlayView?.showToast(note)
@@ -679,14 +767,10 @@ class PoolOverlayService : Service() {
         val picker = BallPickOverlayView(
             context = this,
             tableRect = settings.tableRect,
-            ballRadius = settings.tableRect.width * 0.0155f,
+            ballRadius = settings.ballRadius,
             accentColor = settings.colorArgb,
             detectedBalls = detectedTableBalls,
-            overlayOrigin = {
-                val loc = IntArray(2)
-                overlayView?.getLocationOnScreen(loc)
-                loc[0] to loc[1]
-            },
+            overlayOrigin = { overlayOriginOnScreen() },
             onPreviewPoint = { pt, allowSnap ->
                 val (snapped, _) = resolveTapPoint(pt, allowSnap)
                 val clamped = PoolAimGeometry.clampToRect(snapped, settings.tableRect)
@@ -773,6 +857,15 @@ class PoolOverlayService : Service() {
                 settings = settings.copy(overlayOpacity = op.coerceIn(0.3f, 1.0f))
                 overlayView?.settings = settings
             },
+            onBallRadiusRatioChanged = { ratio ->
+                settings = settings.copy(
+                    ballRadiusRatio = ratio.coerceIn(
+                        PoolAimSettings.MIN_BALL_RADIUS_RATIO,
+                        PoolAimSettings.MAX_BALL_RADIUS_RATIO
+                    )
+                )
+                overlayView?.settings = settings
+            },
             onThemeSelected = { theme -> applyTheme(theme) },
             onPickBall = { openBallPicker() },
             onToggleLock = { toggleLock() },
@@ -837,6 +930,8 @@ class PoolOverlayService : Service() {
         val edit = TableEditOverlayView(
             context = this,
             initialRect = settings.tableRect,
+            ballRadiusProvider = { settings.ballRadius },
+            overlayOrigin = { overlayOriginOnScreen() },
             onRectChanged = { newRect ->
                 val dx = newRect.left - settings.tableRect.left
                 val dy = newRect.top - settings.tableRect.top
@@ -848,6 +943,7 @@ class PoolOverlayService : Service() {
                 )
                 syncAllViews()
             },
+            onAutoAlign = { autoAlignTableViaShizuku() },
             onLock = {
                 locked = true
                 overlayView?.locked = true
@@ -911,6 +1007,7 @@ class PoolOverlayService : Service() {
     private fun syncAllViews() {
         overlayView?.settings = settings
         overlayView?.scannedBalls = lastScannedBalls
+        overlayView?.scanStale = scanStale
         val half = handleSizePx / 2
         markerParams?.let {
             it.x = (settings.marker.x - half).roundToInt()
