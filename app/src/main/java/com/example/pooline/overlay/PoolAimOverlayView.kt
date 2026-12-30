@@ -5,10 +5,12 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.View
 import com.example.pooline.core.DetectedBall
+import com.example.pooline.core.GhostShotInfo
 import com.example.pooline.core.PointF2
 import com.example.pooline.core.PoolAimGeometry
 import com.example.pooline.core.PoolAimSettings
@@ -20,12 +22,14 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Clean, passive, touch-passthrough Pocket Lines overlay canvas:
+ * Clean, passive, touch-passthrough Pocket Lines & Ghost-Ball overlay canvas:
  * - Calibrated table cushion outline + 6 pocket entry-mouth rings
- * - 6 pocket lines radiating from the selected ball (`settings.marker`) straight into each pocket's entry mouth
- * - Redline warnings when a shot cannot reach a pocket due to an obstructing ball or hitting the rail/jaw
- * - Subtle glow + optional animated light pulses along clear pocket lines
- * - Minimal top HUD pill + bottom toast notifications
+ * - Direct pocket lines with exact swept collision points, amber tight-squeeze warnings,
+ *   jaw-knuckle redlines, and cut-angle dimming when the cue ball is detected
+ * - Ghost-ball contact ring, cue-to-ghost aiming ray (plus 1-rail kick fallback),
+ *   pocket acceptance margin cone, and 90° post-impact tangent deflection + scratch warning
+ * - Focus mode (`flags.single`) to declutter the table around the highest-percentage shot
+ * - Zero-allocation animation loop via pre-baked DashPathEffect phase tables
  */
 class PoolAimOverlayView(context: Context) : View(context) {
 
@@ -38,6 +42,12 @@ class PoolAimOverlayView(context: Context) : View(context) {
         }
 
     var scannedBalls: List<DetectedBall> = emptyList()
+        set(value) {
+            field = value
+            postInvalidate()
+        }
+
+    var scanStale: Boolean = false
         set(value) {
             field = value
             postInvalidate()
@@ -65,6 +75,20 @@ class PoolAimOverlayView(context: Context) : View(context) {
     private val cornerRadius = 10f * density
     private val pocketRadius = 10f * density
 
+    // Pre-baked DashPathEffect tables (zero allocations per frame during 30 fps animation)
+    private val flowPeriod = 26f * density
+    private val flowEffects = Array(26) { i ->
+        DashPathEffect(floatArrayOf(2f * density, 24f * density), -(i.toFloat() / 26f) * flowPeriod)
+    }
+    private val bankPeriod = 13f * density
+    private val bankEffects = Array(16) { i ->
+        DashPathEffect(floatArrayOf(7f * density, 6f * density), -(i.toFloat() / 16f) * bankPeriod)
+    }
+    private val staticBankEffect = DashPathEffect(floatArrayOf(7f * density, 6f * density), 0f)
+    private val cueRayEffect = DashPathEffect(floatArrayOf(6f * density, 4f * density), 0f)
+    private val deflectEffect = DashPathEffect(floatArrayOf(4f * density, 4f * density), 0f)
+    private val kickEffect = DashPathEffect(floatArrayOf(8f * density, 5f * density), 0f)
+
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2f * density
@@ -89,6 +113,19 @@ class PoolAimOverlayView(context: Context) : View(context) {
         strokeCap = Paint.Cap.ROUND
     }
 
+    private val amberLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.argb(230, 251, 191, 36)
+    }
+
+    private val amberRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f * density
+        color = Color.argb(215, 251, 191, 36)
+    }
+
     private val redLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -104,7 +141,7 @@ class PoolAimOverlayView(context: Context) : View(context) {
     private val redTailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
-        color = Color.argb(120, 255, 76, 76)
+        color = Color.argb(115, 255, 76, 76)
         pathEffect = DashPathEffect(floatArrayOf(5f * density, 5f * density), 0f)
     }
 
@@ -135,8 +172,50 @@ class PoolAimOverlayView(context: Context) : View(context) {
 
     private val bankBlockedDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(165, 255, 82, 82)
+        color = Color.argb(135, 255, 82, 82)
     }
+
+    private val ghostRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f * density
+        color = Color.argb(245, 255, 255, 255)
+    }
+
+    private val ghostFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(38, 255, 255, 255)
+    }
+
+    private val cueRayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.argb(225, 255, 255, 255)
+        pathEffect = cueRayEffect
+    }
+
+    private val kickRayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.argb(230, 168, 85, 247)
+        pathEffect = kickEffect
+    }
+
+    private val kickDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(240, 192, 132, 252)
+    }
+
+    private val deflectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        pathEffect = deflectEffect
+    }
+
+    private val coneFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private val conePath = Path()
 
     private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -213,6 +292,20 @@ class PoolAimOverlayView(context: Context) : View(context) {
 
     private fun rgba(alpha: Int): Int = PoolAimThemes.withAlpha(settings.colorArgb, alpha)
 
+    private fun flowEffectFor(t: Float, speed: Float): DashPathEffect {
+        val raw = ((t * speed) % flowPeriod + flowPeriod) % flowPeriod
+        val idx = ((raw / flowPeriod) * flowEffects.size).toInt().coerceIn(0, flowEffects.lastIndex)
+        return flowEffects[idx]
+    }
+
+    private fun bankEffectFor(t: Float): DashPathEffect {
+        if (!settings.flags.animate) return staticBankEffect
+        val speed = 22f * density
+        val raw = ((t * speed) % bankPeriod + bankPeriod) % bankPeriod
+        val idx = ((raw / bankPeriod) * bankEffects.size).toInt().coerceIn(0, bankEffects.lastIndex)
+        return bankEffects[idx]
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val s = settings
@@ -220,14 +313,20 @@ class PoolAimOverlayView(context: Context) : View(context) {
         val t = elapsedSeconds()
         val p = pulse(t)
         val thickPx = max(1.2f * density, s.lineThickness * 0.85f * density)
-        val ballR = (s.tableRect.width * 0.0148f).coerceAtLeast(5f * density)
-        val obstacleCenters = scannedBalls.map { it.center }
+        val ballR = s.ballRadius
+
+        // Ignore stale obstacles if user dragged manually without rescanning
+        val activeBalls = if (scanStale) emptyList() else scannedBalls
+        val obstacleCenters = activeBalls.map { it.center }
+        val cueBall = activeBalls.firstOrNull { it.isCueBall }?.center?.takeIf {
+            PoolAimGeometry.dist(it, s.marker) > ballR * 1.45f
+        }
 
         // 1. Table cushion outline
         tempRect.set(s.tableRect.left, s.tableRect.top, s.tableRect.right, s.tableRect.bottom)
         canvas.drawRoundRect(tempRect, cornerRadius, cornerRadius, borderPaint)
 
-        // 2. Pocket entry-mouth rings (centered on the actual ball entry throat, not deep in the hole)
+        // 2. Pocket entry-mouth rings
         val entries = PoolAimGeometry.pocketEntryCenters(s.tableRect, ballR)
         ringPaint.color = rgba(195)
         ringPaint.strokeWidth = 1.4f * density
@@ -237,71 +336,176 @@ class PoolAimOverlayView(context: Context) : View(context) {
             canvas.drawCircle(e.x, e.y, 2.0f * density, entryDotPaint)
         }
 
-        // 3. Pocket lines radiating from selected ball center (marker) to all 6 pocket entry mouths
+        var bestShot: GhostShotInfo? = null
+
+        // 3. Pocket lines, banks, ghost ball, cue deflection & kick fallback
         if (flags.lines) {
-            // 3a. Optional 1-rail bank shot pocket lines (dashed emerald when clear, dim dashed red when blocked)
+            val directLines = PoolAimGeometry.evaluateDirectPocketLines(
+                ball = s.marker,
+                rect = s.tableRect,
+                ballRadius = ballR,
+                obstacles = obstacleCenters,
+                cueBall = cueBall
+            )
+
+            if (flags.ghost && cueBall != null) {
+                bestShot = PoolAimGeometry.computeGhostShot(
+                    cue = cueBall,
+                    obj = s.marker,
+                    rect = s.tableRect,
+                    ballRadius = ballR,
+                    obstacles = obstacleCenters,
+                    allowKickFallback = flags.kick
+                )
+            }
+
+            val anyDirectPlayable = directLines.any { it.isPlayableWithCue }
+            val focusedPocketIdx = bestShot?.takeIf { it.bankRailHit == null }?.pocketIndex
+                ?: directLines.firstOrNull { it.isPlayableWithCue }?.pocketIndex
+
+            // 3a. Optional 1-rail bank shot pocket lines
             if (flags.bank) {
-                val banks = PoolAimGeometry.evaluateBankPocketLines(s.marker, s.tableRect, ballR, obstacleCenters)
-                val dashPhase = if (flags.animate) -t * 22f * density else 0f
+                val banks = PoolAimGeometry.evaluateBankPocketLines(
+                    ball = s.marker,
+                    rect = s.tableRect,
+                    ballRadius = ballR,
+                    obstacles = obstacleCenters,
+                    cueBall = cueBall
+                )
                 bankLinePaint.strokeWidth = max(1.1f * density, thickPx * 0.65f)
-                bankLinePaint.pathEffect = DashPathEffect(floatArrayOf(7f * density, 6f * density), dashPhase)
+                bankLinePaint.pathEffect = bankEffectFor(t)
 
                 for (ev in banks) {
                     val b = ev.bank
-                    val blocked = flags.redline && ev.isBlocked
-                    bankLinePaint.color = if (blocked) {
-                        Color.argb(115, 255, 76, 76)
-                    } else {
-                        Color.argb(175, 52, 211, 153)
+                    val isBestBank = bestShot?.bankRailHit != null &&
+                        bestShot.pocketIndex == b.pocketIndex &&
+                        PoolAimGeometry.dist(bestShot.bankRailHit, b.railHit) < 2f
+
+                    // In Focus mode (`flags.single`), only show clear banks when no direct pocket is playable (or the active best bank)
+                    if (flags.single && anyDirectPlayable && !isBestBank) continue
+
+                    val blocked = flags.redline && (ev.isBlocked || ev.cueBlocked)
+                    if (flags.single && blocked && !isBestBank) continue
+
+                    // Dim banks that require impossible back-cuts when cue ball is known
+                    val impossibleCut = ev.cutAngleDeg != null && ev.cutAngleDeg > PoolAimGeometry.MAX_PLAYABLE_CUT_DEG
+                    if (impossibleCut && !isBestBank && flags.single) continue
+
+                    bankLinePaint.color = when {
+                        isBestBank -> Color.argb(235, 52, 211, 153)
+                        blocked -> Color.argb(72, 255, 76, 76)
+                        impossibleCut -> Color.argb(48, 52, 211, 153)
+                        ev.isTightSqueeze -> Color.argb(190, 251, 191, 36)
+                        else -> Color.argb(165, 52, 211, 153)
                     }
                     canvas.drawLine(s.marker.x, s.marker.y, b.railHit.x, b.railHit.y, bankLinePaint)
                     canvas.drawLine(b.railHit.x, b.railHit.y, ev.entry.x, ev.entry.y, bankLinePaint)
                     canvas.drawCircle(
                         b.railHit.x,
                         b.railHit.y,
-                        3.0f * density,
+                        if (isBestBank) 4.0f * density else 2.8f * density,
                         if (blocked) bankBlockedDotPaint else bankDotPaint
                     )
                 }
             }
 
-            // 3b. Direct pocket lines targeting the 6 pocket entry mouths
-            val directLines = PoolAimGeometry.evaluateDirectPocketLines(s.marker, s.tableRect, ballR, obstacleCenters)
-
-            // Draw blocked (red) lines first so clear playable lines stand out cleanly on top
-            if (flags.redline) {
+            // 3b. Draw blocked (red) direct lines first so playable lines stand out cleanly on top
+            if (flags.redline && !flags.single) {
                 redLinePaint.strokeWidth = max(1.2f * density, thickPx * 0.9f)
                 redTailPaint.strokeWidth = max(1.0f * density, thickPx * 0.65f)
                 for (line in directLines) {
                     if (!line.isBlocked) continue
+                    val impossibleCut = line.cutAngleDeg != null &&
+                        line.cutAngleDeg > PoolAimGeometry.MAX_PLAYABLE_CUT_DEG
+                    val redAlpha = if (impossibleCut) 95 else 215
+                    redLinePaint.color = Color.argb(redAlpha, 255, 68, 68)
+                    redTailPaint.color = Color.argb(redAlpha / 2, 255, 76, 76)
+
                     val bp = line.blockPoint
                     if (bp != null) {
-                        drawRedShadowLine(canvas, s.marker, bp)
+                        if (!impossibleCut) drawRedShadowLine(canvas, s.marker, bp)
                         canvas.drawLine(s.marker.x, s.marker.y, bp.x, bp.y, redLinePaint)
                         canvas.drawLine(bp.x, bp.y, line.entry.x, line.entry.y, redTailPaint)
                         if (line.blockReason == ShotBlockReason.OBSTRUCTED_BY_BALL) {
-                            canvas.drawCircle(bp.x, bp.y, ballR * 0.95f, redMarkerPaint)
+                            val ringCenter = line.blockingBallCenter ?: bp
+                            canvas.drawCircle(ringCenter.x, ringCenter.y, ballR * 0.98f, redMarkerPaint)
                         } else {
-                            // Crisp red "X" at the rail/jaw collision point
+                            // Crisp red "X" at the pocket jaw / rail collision point
                             val xSz = 4.5f * density
                             canvas.drawLine(bp.x - xSz, bp.y - xSz, bp.x + xSz, bp.y + xSz, redMarkerPaint)
                             canvas.drawLine(bp.x - xSz, bp.y + xSz, bp.x + xSz, bp.y - xSz, redMarkerPaint)
                         }
                     } else {
-                        drawRedShadowLine(canvas, s.marker, line.entry)
+                        if (!impossibleCut) drawRedShadowLine(canvas, s.marker, line.entry)
                         canvas.drawLine(s.marker.x, s.marker.y, line.entry.x, line.entry.y, redLinePaint)
                     }
                 }
             }
 
-            // Draw clear lines (or all lines if redline toggle is off)
-            linePaint.color = rgba(225)
-            linePaint.strokeWidth = thickPx
+            // 3c. Draw clear direct lines (with amber tight-squeeze, cut-angle dimming & focus mode)
             for (line in directLines) {
                 if (flags.redline && line.isBlocked) continue
-                drawShadowLine(canvas, s.marker, line.entry)
-                canvas.drawLine(s.marker.x, s.marker.y, line.entry.x, line.entry.y, linePaint)
-                drawFlow(canvas, s.marker, line.entry, t, speed = 52f * density)
+
+                val isFocused = line.pocketIndex == focusedPocketIdx && bestShot?.bankRailHit == null
+                val impossibleCut = line.cutAngleDeg != null &&
+                    line.cutAngleDeg > PoolAimGeometry.MAX_PLAYABLE_CUT_DEG
+                val isSecondary = flags.single && !isFocused
+
+                // Draw pocket acceptance tolerance cone for the active/focused direct shot
+                if (isFocused && !impossibleCut && !line.cueBlocked) {
+                    drawPocketAcceptanceCone(canvas, s.marker, line.pocketIndex, s.tableRect, ballR)
+                }
+
+                when {
+                    line.cueBlocked && !impossibleCut -> {
+                        // Object path is clear, but cue ball cannot reach the ghost ball
+                        linePaint.color = Color.argb(if (isSecondary) 45 else 115, 255, 138, 76)
+                        linePaint.strokeWidth = max(1.0f * density, thickPx * 0.78f)
+                        canvas.drawLine(s.marker.x, s.marker.y, line.entry.x, line.entry.y, linePaint)
+                    }
+                    impossibleCut -> {
+                        // Back-cut (> 80°): dim softly so playable pockets immediately pop
+                        if (!flags.single) {
+                            linePaint.color = rgba(52)
+                            linePaint.strokeWidth = max(1.0f * density, thickPx * 0.65f)
+                            canvas.drawLine(s.marker.x, s.marker.y, line.entry.x, line.entry.y, linePaint)
+                        }
+                    }
+                    line.isTightSqueeze -> {
+                        // Clear, but another ball sits within 2.00R..2.28R -> amber caution
+                        amberLinePaint.color = Color.argb(if (isSecondary) 75 else 230, 251, 191, 36)
+                        amberLinePaint.strokeWidth = if (isFocused) thickPx * 1.05f else thickPx * 0.9f
+                        canvas.drawLine(s.marker.x, s.marker.y, line.entry.x, line.entry.y, amberLinePaint)
+                        if (!isSecondary) {
+                            drawFlow(canvas, s.marker, line.entry, t, speed = 44f * density)
+                            line.tightBallCenter?.let { tb ->
+                                canvas.drawCircle(tb.x, tb.y, ballR * 1.02f, amberRingPaint)
+                            }
+                        }
+                    }
+                    else -> {
+                        val alphaLine = if (isSecondary) 58 else if (isFocused) 245 else 220
+                        linePaint.color = rgba(alphaLine)
+                        linePaint.strokeWidth = if (isFocused) thickPx * 1.08f else thickPx
+                        if (!isSecondary) {
+                            drawShadowLine(canvas, s.marker, line.entry)
+                        }
+                        canvas.drawLine(s.marker.x, s.marker.y, line.entry.x, line.entry.y, linePaint)
+                        if (!isSecondary) {
+                            drawFlow(canvas, s.marker, line.entry, t, speed = 52f * density)
+                        }
+                    }
+                }
+            }
+
+            // 3d. Ghost-Ball Contact Ring, Cue Aiming Ray, Kick Ray & 90° Cue Deflection
+            if (flags.ghost && cueBall != null && bestShot != null) {
+                drawGhostShotOverlay(canvas, cueBall, s.marker, bestShot, ballR, thickPx, p)
+            } else if (cueBall != null) {
+                // Subtle ring on the detected cue ball so the user knows Pooline sees it
+                ringPaint.color = Color.argb(125, 56, 189, 248)
+                ringPaint.strokeWidth = 1.3f * density
+                canvas.drawCircle(cueBall.x, cueBall.y, ballR * 1.05f, ringPaint)
             }
 
             // Exact ball-sized hollow alignment ring around marker so the ball fits snugly inside
@@ -316,13 +520,90 @@ class PoolAimOverlayView(context: Context) : View(context) {
             }
         }
 
-        // 4. Minimal HUD pill
+        // 4. Actionable HUD pill
         if (flags.hud) {
-            drawHud(canvas)
+            drawHud(canvas, bestShot)
         }
 
         // 5. Toasts
         drawToasts(canvas)
+    }
+
+    private fun drawPocketAcceptanceCone(
+        canvas: Canvas,
+        start: PointF2,
+        pocketIndex: Int,
+        rect: com.example.pooline.core.Rect4,
+        ballR: Float
+    ) {
+        val bounds = PoolAimGeometry.pocketAcceptanceBounds(start, pocketIndex, rect, ballR) ?: return
+        val (leftPt, rightPt) = bounds
+        conePath.reset()
+        conePath.moveTo(start.x, start.y)
+        conePath.lineTo(leftPt.x, leftPt.y)
+        conePath.lineTo(rightPt.x, rightPt.y)
+        conePath.close()
+        coneFillPaint.color = rgba(26)
+        canvas.drawPath(conePath, coneFillPaint)
+    }
+
+    private fun drawGhostShotOverlay(
+        canvas: Canvas,
+        cueBall: PointF2,
+        objBall: PointF2,
+        shot: GhostShotInfo,
+        ballR: Float,
+        thickPx: Float,
+        pulse: Float
+    ) {
+        val ghost = shot.ghostBall
+
+        // Cue ball indicator ring
+        ringPaint.color = Color.argb(200, 56, 189, 248)
+        ringPaint.strokeWidth = 1.6f * density
+        canvas.drawCircle(cueBall.x, cueBall.y, ballR * 1.05f, ringPaint)
+
+        // Cue aiming line -> ghost ball (direct or 1-rail kick)
+        val kickHit = shot.kickRailHit
+        if (kickHit != null) {
+            kickRayPaint.strokeWidth = max(1.3f * density, thickPx * 0.85f)
+            canvas.drawLine(cueBall.x, cueBall.y, kickHit.x, kickHit.y, kickRayPaint)
+            canvas.drawLine(kickHit.x, kickHit.y, ghost.x, ghost.y, kickRayPaint)
+            canvas.drawCircle(kickHit.x, kickHit.y, 4.0f * density, kickDotPaint)
+        } else {
+            cueRayPaint.strokeWidth = max(1.3f * density, thickPx * 0.82f)
+            canvas.drawLine(cueBall.x, cueBall.y, ghost.x, ghost.y, cueRayPaint)
+        }
+
+        // 90° post-impact stun deflection line + scratch warning
+        val deflectEnd = shot.cueDeflectionEnd
+        if (deflectEnd != null) {
+            deflectPaint.strokeWidth = max(1.2f * density, thickPx * 0.72f)
+            deflectPaint.color = if (shot.scratchRisk) {
+                Color.argb((180 + 75 * pulse).roundToInt().coerceIn(0, 255), 255, 72, 72)
+            } else {
+                Color.argb(165, 56, 189, 248)
+            }
+            canvas.drawLine(ghost.x, ghost.y, deflectEnd.x, deflectEnd.y, deflectPaint)
+            if (shot.scratchRisk) {
+                val xSz = 4.5f * density
+                canvas.drawLine(deflectEnd.x - xSz, deflectEnd.y - xSz, deflectEnd.x + xSz, deflectEnd.y + xSz, redMarkerPaint)
+                canvas.drawLine(deflectEnd.x - xSz, deflectEnd.y + xSz, deflectEnd.x + xSz, deflectEnd.y - xSz, redMarkerPaint)
+            }
+        }
+
+        // Ghost ball contact circle (player overlaps 8BP's white aim circle right on top of this!)
+        canvas.drawCircle(ghost.x, ghost.y, ballR, ghostFillPaint)
+        canvas.drawCircle(ghost.x, ghost.y, ballR, ghostRingPaint)
+        // Tiny center alignment dot inside ghost ball
+        entryDotPaint.color = Color.argb(245, 255, 255, 255)
+        canvas.drawCircle(ghost.x, ghost.y, 2.2f * density, entryDotPaint)
+
+        // Subtle contact tick between ghost ball and object ball
+        val contactX = (ghost.x + objBall.x) * 0.5f
+        val contactY = (ghost.y + objBall.y) * 0.5f
+        entryDotPaint.color = rgba(235)
+        canvas.drawCircle(contactX, contactY, 2.0f * density, entryDotPaint)
     }
 
     private fun drawShadowLine(canvas: Canvas, a: PointF2, b: PointF2) {
@@ -348,23 +629,34 @@ class PoolAimOverlayView(context: Context) : View(context) {
         val w = max(1.2f * density, settings.lineThickness * 0.45f * density)
         flowPaint.color = Color.argb(200, 255, 255, 255)
         flowPaint.strokeWidth = w
-        val phase = -(t * speed)
-        flowPaint.pathEffect = DashPathEffect(floatArrayOf(2f * density, 24f * density), phase)
+        flowPaint.pathEffect = flowEffectFor(t, speed)
         canvas.drawLine(a.x, a.y, b.x, b.y, flowPaint)
     }
 
-    private fun drawHud(canvas: Canvas) {
-        val text = if (locked) {
-            "🔒 Locked  ·  Pocket Lines  ·  Tap 🎯 on any ball"
-        } else {
-            "🔓 Unlocked  ·  Drag table or white grips"
+    private fun drawHud(canvas: Canvas, bestShot: GhostShotInfo?) {
+        val isWarning = bestShot?.scratchRisk == true
+        val text = when {
+            !locked -> "🔓 Unlocked  ·  Drag grips, nudge, or Auto-Align"
+            bestShot != null -> {
+                val deg = bestShot.cutAngleDeg.roundToInt()
+                when {
+                    bestShot.scratchRisk -> "⚠️ Scratch Risk  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
+                    bestShot.kickRailHit != null -> "⚡ 1-Rail Kick  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
+                    bestShot.bankRailHit != null -> "↗ Bank Shot  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
+                    else -> "🎯 Cut ${deg}°  ·  ${bestShot.difficulty}  ·  Ghost Ready"
+                }
+            }
+            scanStale -> "🔒 Locked  ·  Manual position  ·  Tap 🎯 to rescan"
+            scannedBalls.isNotEmpty() -> "🔒 Locked  ·  ${scannedBalls.size} balls scanned  ·  Tap 🎯 to switch"
+            else -> "🔒 Locked  ·  Pocket Lines  ·  Tap 🎯 on any ball"
         }
         val padH = 14f * density
         val h = 24f * density
         val w = hudTextPaint.measureText(text) + padH * 2f
         val left = (width - w) * 0.5f
         val top = 4f * density
-        drawPill(canvas, left, top, w, h, text, hudTextPaint, alpha = 215, accent = true)
+        val borderOverride = if (isWarning) Color.argb(235, 255, 72, 72) else null
+        drawPill(canvas, left, top, w, h, text, hudTextPaint, alpha = 215, accent = true, borderColorOverride = borderOverride)
     }
 
     private fun drawToasts(canvas: Canvas) {
@@ -398,13 +690,15 @@ class PoolAimOverlayView(context: Context) : View(context) {
         text: String,
         paint: Paint,
         alpha: Int,
-        accent: Boolean
+        accent: Boolean,
+        borderColorOverride: Int? = null
     ) {
         tempRect.set(left, top, left + w, top + h)
         pillBgPaint.color = Color.argb(alpha.coerceIn(0, 255), 11, 15, 25)
         canvas.drawRoundRect(tempRect, h * 0.5f, h * 0.5f, pillBgPaint)
         if (accent) {
-            pillBorderPaint.color = rgba((160 * (alpha / 235f)).roundToInt().coerceIn(0, 255))
+            pillBorderPaint.color = borderColorOverride
+                ?: rgba((160 * (alpha / 235f)).roundToInt().coerceIn(0, 255))
             canvas.drawRoundRect(tempRect, h * 0.5f, h * 0.5f, pillBorderPaint)
         }
         val baseline = tempRect.centerY() - (paint.ascent() + paint.descent()) * 0.5f

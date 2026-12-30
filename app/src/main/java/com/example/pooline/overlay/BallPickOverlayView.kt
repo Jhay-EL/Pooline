@@ -91,7 +91,13 @@ class BallPickOverlayView(
         private var nudging = false
 
         private val scrimPaint = Paint().apply {
-            color = Color.argb(18, 0, 0, 0)
+            color = Color.argb(10, 0, 0, 0)
+        }
+        private val cueLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            textSize = 9.5f * density
+            color = Color.argb(235, 56, 189, 248)
+            setShadowLayer(2f * density, 0f, 0f, Color.BLACK)
         }
         private val detectedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -128,6 +134,9 @@ class BallPickOverlayView(
                 val p = if (ball.isCueBall) cueRingPaint else detectedRingPaint
                 canvas.drawCircle(ball.center.x, ball.center.y, r * 1.15f, p)
                 canvas.drawCircle(ball.center.x, ball.center.y, 2.2f * density, detectedDotPaint)
+                if (ball.isCueBall) {
+                    canvas.drawText("CUE", ball.center.x, ball.center.y - r * 1.35f, cueLabelPaint)
+                }
             }
 
             val pt = currentPt ?: return
