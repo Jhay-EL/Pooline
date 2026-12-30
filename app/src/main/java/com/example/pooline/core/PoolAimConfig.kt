@@ -12,7 +12,8 @@ data class PoolAimFlags(
     val single: Boolean = false,
     val bank: Boolean = true,
     val doubleBank: Boolean = false,
-    val ghost: Boolean = false,
+    val ghost: Boolean = true,
+    val kick: Boolean = true,
     val hud: Boolean = true,
     val animate: Boolean = true,
     val snap: Boolean = true,
@@ -32,11 +33,19 @@ data class PoolAimSettings(
     val flags: PoolAimFlags = PoolAimFlags(),
     val lineThickness: Int = 3,
     val overlayOpacity: Float = 0.95f,
-    val colorArgb: Int = PoolAimThemes.THEMES[2].rgbInt // Cyber Cyan: high-contrast & ignored by white cue tracker
+    val colorArgb: Int = PoolAimThemes.THEMES[2].rgbInt, // Cyber Cyan: high-contrast & ignored by white cue tracker
+    val ballRadiusRatio: Float = DEFAULT_BALL_RADIUS_RATIO
 ) {
-    val ballRadius: Float get() = tableRect.width * 0.0125f
+    /** Unified single source of truth for ball radius across geometry, vision, and overlay rendering. */
+    val ballRadius: Float
+        get() = (tableRect.width * ballRadiusRatio.coerceIn(MIN_BALL_RADIUS_RATIO, MAX_BALL_RADIUS_RATIO))
+            .coerceAtLeast(4f)
 
     companion object {
+        const val DEFAULT_BALL_RADIUS_RATIO = 0.0155f
+        const val MIN_BALL_RADIUS_RATIO = 0.0105f
+        const val MAX_BALL_RADIUS_RATIO = 0.0230f
+
         fun defaultForScreen(screenWidth: Int, screenHeight: Int): PoolAimSettings {
             val w = screenWidth.coerceAtLeast(320).toFloat()
             val h = screenHeight.coerceAtLeast(240).toFloat()
@@ -117,6 +126,7 @@ object PoolAimConfig {
             appendLine("    \"bank\": ${s.flags.bank},")
             appendLine("    \"double_bank\": ${s.flags.doubleBank},")
             appendLine("    \"ghost\": ${s.flags.ghost},")
+            appendLine("    \"kick\": ${s.flags.kick},")
             appendLine("    \"hud\": ${s.flags.hud},")
             appendLine("    \"animate\": ${s.flags.animate},")
             appendLine("    \"snap\": ${s.flags.snap},")
@@ -125,7 +135,8 @@ object PoolAimConfig {
             appendLine("  },")
             appendLine("  \"visuals\": {")
             appendLine("    \"thickness\": ${s.lineThickness.coerceIn(1, 10)},")
-            appendLine("    \"opacity\": ${s.overlayOpacity.coerceIn(0.3f, 1.0f)}")
+            appendLine("    \"opacity\": ${s.overlayOpacity.coerceIn(0.3f, 1.0f)},")
+            appendLine("    \"ball_radius_ratio\": ${s.ballRadiusRatio.coerceIn(PoolAimSettings.MIN_BALL_RADIUS_RATIO, PoolAimSettings.MAX_BALL_RADIUS_RATIO)}")
             appendLine("  },")
             appendLine("  \"color\": [$r, $g, $b, $a]")
             append("}")
@@ -155,6 +166,7 @@ object PoolAimConfig {
                 bank = togglesMap["bank"] as? Boolean ?: fallback.flags.bank,
                 doubleBank = togglesMap["double_bank"] as? Boolean ?: fallback.flags.doubleBank,
                 ghost = togglesMap["ghost"] as? Boolean ?: fallback.flags.ghost,
+                kick = togglesMap["kick"] as? Boolean ?: fallback.flags.kick,
                 hud = togglesMap["hud"] as? Boolean ?: fallback.flags.hud,
                 animate = togglesMap["animate"] as? Boolean ?: fallback.flags.animate,
                 snap = togglesMap["snap"] as? Boolean ?: fallback.flags.snap,
@@ -168,6 +180,11 @@ object PoolAimConfig {
         val visualsMap = root["visuals"] as? Map<*, *>
         val thickness = parseNum(visualsMap?.get("thickness"), 1f, 10f)?.toInt() ?: fallback.lineThickness
         val opacity = parseNum(visualsMap?.get("opacity"), 0.3f, 1.0f) ?: fallback.overlayOpacity
+        val ballRadiusRatio = parseNum(
+            visualsMap?.get("ball_radius_ratio"),
+            PoolAimSettings.MIN_BALL_RADIUS_RATIO,
+            PoolAimSettings.MAX_BALL_RADIUS_RATIO
+        ) ?: fallback.ballRadiusRatio
         val colorArgb = parseColor(root["color"]) ?: fallback.colorArgb
 
         return PoolAimSettings(
@@ -179,7 +196,8 @@ object PoolAimConfig {
             flags = flags,
             lineThickness = thickness,
             overlayOpacity = opacity,
-            colorArgb = colorArgb
+            colorArgb = colorArgb,
+            ballRadiusRatio = ballRadiusRatio
         )
     }
 

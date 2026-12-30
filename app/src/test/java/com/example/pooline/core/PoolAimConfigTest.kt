@@ -18,10 +18,11 @@ class PoolAimConfigTest {
             p2 = PointF2(300f, 150f),
             marker = PointF2(200f, 160f),
             lastTarget = "p1",
-            flags = PoolAimFlags(lines = false, ghost = false, animate = false, snap = true),
+            flags = PoolAimFlags(lines = false, ghost = false, kick = false, animate = false, snap = true),
             lineThickness = 5,
             overlayOpacity = 0.5f,
-            colorArgb = PoolAimThemes.THEMES[2].rgbInt
+            colorArgb = PoolAimThemes.THEMES[2].rgbInt,
+            ballRadiusRatio = 0.0175f
         )
         PoolAimConfig.save(input, tmp)
         val out = PoolAimConfig.load(tmp, fallback)
@@ -35,6 +36,7 @@ class PoolAimConfigTest {
         assertEquals(5, out.lineThickness)
         assertEquals(0.5f, out.overlayOpacity, 1e-4f)
         assertEquals(input.colorArgb, out.colorArgb)
+        assertEquals(0.0175f, out.ballRadiusRatio, 1e-4f)
     }
 
     @Test
@@ -42,7 +44,7 @@ class PoolAimConfigTest {
         val raw = """
             {
               "p1": ["a", 1],
-              "visuals": {"thickness": 9999, "opacity": -4},
+              "visuals": {"thickness": 9999, "opacity": -4, "ball_radius_ratio": 9.9},
               "color": [999, -1, "x"],
               "table_rect": [0, 0, 1, 1],
               "last_target": "evil",
@@ -52,6 +54,7 @@ class PoolAimConfigTest {
         val out = PoolAimConfig.sanitize(raw, fallback)
         assertEquals(10, out.lineThickness)
         assertEquals(0.3f, out.overlayOpacity, 1e-4f)
+        assertEquals(PoolAimSettings.MAX_BALL_RADIUS_RATIO, out.ballRadiusRatio, 1e-4f)
         assertEquals(120f, out.tableRect.width, 1e-4f)
         assertEquals(80f, out.tableRect.height, 1e-4f)
         assertEquals(fallback.lastTarget, out.lastTarget)
