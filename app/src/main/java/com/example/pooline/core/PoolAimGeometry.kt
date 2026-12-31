@@ -646,11 +646,16 @@ object PoolAimGeometry {
         rect: Rect4,
         ballRadius: Float,
         obstacles: List<PointF2> = emptyList(),
-        cueBall: PointF2? = null
+        cueBall: PointF2? = null,
+        includeShortRailSideBanks: Boolean = true
     ): List<EvaluatedBankPocketLine> {
         val entries = pocketEntryCenters(rect, ballRadius)
         val pockets = pocketCenters(rect)
-        val banks = bankPocketLines(ball, rect, ballRadius)
+        val banks = if (includeShortRailSideBanks) {
+            allRailBankPocketLines(ball, rect, ballRadius)
+        } else {
+            bankPocketLines(ball, rect, ballRadius)
+        }
         val validCue = cueBall?.takeIf { dist(it, ball) > ballRadius * SELF_BALL_IGNORE_FACTOR }
         val otherBalls = obstacles.filter { dist(it, ball) > ballRadius * SELF_BALL_IGNORE_FACTOR }
         val otherForCue = if (validCue != null) {
@@ -924,6 +929,44 @@ object PoolAimGeometry {
                 continue
             }
             // Extend visual endpoint cleanly to the pocket center while keeping railHit exact
+            out.add(BankPocketLine(pocketIndex = pocketIdx, railHit = railHit, pocket = pockets[pocketIdx]))
+        }
+        return out
+    }
+
+    /**
+     * Complete non-degenerate 1-rail bank lines including short-rail-to-side-pocket banks
+     * (left/right rails into top-middle and bottom-middle side pockets) in addition to the 10
+     * standard opposite-rail banks.
+     */
+    fun allRailBankPocketLines(
+        ball: PointF2,
+        rect: Rect4,
+        ballRadius: Float
+    ): List<BankPocketLine> {
+        val play = rect.inset(ballRadius)
+        val clampedBall = clampToRect(ball, play)
+        val entries = pocketEntryCenters(rect, ballRadius)
+        val pockets = pocketCenters(rect)
+        val bankSpecs = listOf(
+            3 to 0, 4 to 0, 5 to 0, // bottom pockets off top rail
+            0 to 1, 1 to 1, 2 to 1, // top pockets off bottom rail
+            1 to 2, 2 to 2, 4 to 2, 5 to 2, // middle & right pockets off left rail
+            0 to 3, 1 to 3, 3 to 3, 4 to 3  // middle & left pockets off right rail
+        )
+        val out = ArrayList<BankPocketLine>(bankSpecs.size)
+        for ((pocketIdx, railId) in bankSpecs) {
+            val entry = entries[pocketIdx]
+            val mirrored = when (railId) {
+                0 -> PointF2(entry.x, 2f * play.top - entry.y)
+                1 -> PointF2(entry.x, 2f * play.bottom - entry.y)
+                2 -> PointF2(2f * play.left - entry.x, entry.y)
+                else -> PointF2(2f * play.right - entry.x, entry.y)
+            }
+            val railHit = intersectRail(clampedBall, mirrored, play, railId) ?: continue
+            if (dist(clampedBall, railHit) < ballRadius * 1.5f || dist(railHit, entry) < ballRadius * 2.5f) {
+                continue
+            }
             out.add(BankPocketLine(pocketIndex = pocketIdx, railHit = railHit, pocket = pockets[pocketIdx]))
         }
         return out
