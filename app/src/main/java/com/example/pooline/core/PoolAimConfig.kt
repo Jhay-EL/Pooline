@@ -18,7 +18,11 @@ data class PoolAimFlags(
     val animate: Boolean = true,
     val snap: Boolean = true,
     val autoFollow: Boolean = false,
-    val redline: Boolean = true
+    val redline: Boolean = true,
+    val suitFilter: Boolean = true,
+    val playableOnly: Boolean = true,
+    val combo: Boolean = true,
+    val solidLines: Boolean = false
 )
 
 /**
@@ -131,7 +135,11 @@ object PoolAimConfig {
             appendLine("    \"animate\": ${s.flags.animate},")
             appendLine("    \"snap\": ${s.flags.snap},")
             appendLine("    \"auto_follow\": ${s.flags.autoFollow},")
-            appendLine("    \"redline\": ${s.flags.redline}")
+            appendLine("    \"redline\": ${s.flags.redline},")
+            appendLine("    \"suit_filter\": ${s.flags.suitFilter},")
+            appendLine("    \"playable_only\": ${s.flags.playableOnly},")
+            appendLine("    \"combo\": ${s.flags.combo},")
+            appendLine("    \"solid_lines\": ${s.flags.solidLines}")
             appendLine("  },")
             appendLine("  \"visuals\": {")
             appendLine("    \"thickness\": ${s.lineThickness.coerceIn(1, 10)},")
@@ -171,7 +179,11 @@ object PoolAimConfig {
                 animate = togglesMap["animate"] as? Boolean ?: fallback.flags.animate,
                 snap = togglesMap["snap"] as? Boolean ?: fallback.flags.snap,
                 autoFollow = togglesMap["auto_follow"] as? Boolean ?: fallback.flags.autoFollow,
-                redline = togglesMap["redline"] as? Boolean ?: fallback.flags.redline
+                redline = togglesMap["redline"] as? Boolean ?: fallback.flags.redline,
+                suitFilter = togglesMap["suit_filter"] as? Boolean ?: fallback.flags.suitFilter,
+                playableOnly = togglesMap["playable_only"] as? Boolean ?: fallback.flags.playableOnly,
+                combo = togglesMap["combo"] as? Boolean ?: fallback.flags.combo,
+                solidLines = togglesMap["solid_lines"] as? Boolean ?: fallback.flags.solidLines
             )
         } else {
             fallback.flags
