@@ -15,7 +15,6 @@ import com.example.pooline.core.PoolAimFlags
 import com.example.pooline.core.PoolAimSettings
 import com.example.pooline.core.PoolAimTheme
 import com.example.pooline.core.PoolAimThemes
-import kotlin.math.roundToInt
 
 /**
  * Clean dark glassmorphic settings drawer for Pooline Pocket Lines & Ghost-Ball aiming.
@@ -26,8 +25,8 @@ class PoolAimPanelView(
     initialLocked: Boolean,
     private val onFlagsChanged: (PoolAimFlags) -> Unit,
     private val onThicknessChanged: (Int) -> Unit,
+    private val onLineOpacityChanged: (Float) -> Unit,
     private val onOpacityChanged: (Float) -> Unit,
-    private val onBallRadiusRatioChanged: (Float) -> Unit,
     private val onThemeSelected: (PoolAimTheme) -> Unit,
     private val onPickBall: () -> Unit,
     private val onToggleLock: () -> Unit,
@@ -43,9 +42,10 @@ class PoolAimPanelView(
     private var locked: Boolean = initialLocked
 
     private val switches = LinkedHashMap<String, Switch>()
+    private var syncing = false
     private lateinit var thickSeek: SeekBar
+    private lateinit var lineOpacitySeek: SeekBar
     private lateinit var opacitySeek: SeekBar
-    private lateinit var ballSizeSeek: SeekBar
     private lateinit var lockButton: TextView
 
     init {
@@ -89,28 +89,43 @@ class PoolAimPanelView(
         // Toggles
         container.addView(sectionLabel("SHOT GUIDES"))
         addToggleRow(container, "lines", "Show pocket lines", flags.lines) { flags = flags.copy(lines = it) }
+        addToggleRow(container, "playableOnly", "✅ Possible shots only", flags.playableOnly) { flags = flags.copy(playableOnly = it) }
+        addToggleRow(container, "combo", "🔗 Combination (plant) shots", flags.combo) { flags = flags.copy(combo = it) }
         addToggleRow(container, "ghost", "👻 Ghost ball & deflection", flags.ghost) { flags = flags.copy(ghost = it) }
         addToggleRow(container, "single", "✨ Focus best shot", flags.single) { flags = flags.copy(single = it) }
         addToggleRow(container, "redline", "🔴 Redline / amber warnings", flags.redline) { flags = flags.copy(redline = it) }
         addToggleRow(container, "bank", "Bank shot pocket lines", flags.bank) { flags = flags.copy(bank = it) }
         addToggleRow(container, "kick", "⚡ 1-rail kick fallback", flags.kick) { flags = flags.copy(kick = it) }
         addToggleRow(container, "snap", "🎯 1-shot Shizuku table scan", flags.snap) { flags = flags.copy(snap = it) }
+        addToggleRow(container, "suitFilter", "🎱 Filter Solids / Stripes", flags.suitFilter) { flags = flags.copy(suitFilter = it) }
         addToggleRow(container, "hud", "Top status pill", flags.hud) { flags = flags.copy(hud = it) }
-        addToggleRow(container, "animate", "Animated flow pulses", flags.animate) { flags = flags.copy(animate = it) }
+        addToggleRow(container, "animate", "Animated flow pulses", flags.animate && !flags.solidLines) { checked ->
+            flags = if (checked) flags.copy(animate = true, solidLines = false) else flags.copy(animate = false)
+            if (checked) {
+                syncing = true
+                switches["solidLines"]?.isChecked = false
+                syncing = false
+            }
+        }
 
-        // Sliders
-        container.addView(sectionLabel("APPEARANCE & CALIBRATION"))
+        // Appearance sliders & straight-line toggle
+        container.addView(sectionLabel("APPEARANCE"))
+        addToggleRow(container, "solidLines", "📏 Straight solid lines", flags.solidLines) { checked ->
+            flags = if (checked) flags.copy(solidLines = true, animate = false) else flags.copy(solidLines = false)
+            if (checked) {
+                syncing = true
+                switches["animate"]?.isChecked = false
+                syncing = false
+            }
+        }
         thickSeek = addSliderRow(container, "Line thickness", 1, 10, initialSettings.lineThickness) {
             onThicknessChanged(it)
         }
+        lineOpacitySeek = addSliderRow(container, "Line opacity", 15, 100, (initialSettings.lineOpacity * 100).toInt()) {
+            onLineOpacityChanged((it / 100f).coerceIn(0.15f, 1.0f))
+        }
         opacitySeek = addSliderRow(container, "Overlay opacity", 30, 100, (initialSettings.overlayOpacity * 100).toInt()) {
             onOpacityChanged((it / 100f).coerceIn(0.3f, 1.0f))
-        }
-        val minBallTicks = (PoolAimSettings.MIN_BALL_RADIUS_RATIO * 10000f).roundToInt()
-        val maxBallTicks = (PoolAimSettings.MAX_BALL_RADIUS_RATIO * 10000f).roundToInt()
-        val curBallTicks = (initialSettings.ballRadiusRatio * 10000f).roundToInt().coerceIn(minBallTicks, maxBallTicks)
-        ballSizeSeek = addSliderRow(container, "Ball ring size", minBallTicks, maxBallTicks, curBallTicks) {
-            onBallRadiusRatioChanged(it / 10000f)
         }
 
         // Theme Swatches
@@ -163,24 +178,27 @@ class PoolAimPanelView(
     }
 
     fun syncFromSettings(settings: PoolAimSettings, isLocked: Boolean) {
+        syncing = true
         flags = settings.flags
         locked = isLocked
         switches["lines"]?.isChecked = flags.lines
+        switches["playableOnly"]?.isChecked = flags.playableOnly
+        switches["combo"]?.isChecked = flags.combo
         switches["ghost"]?.isChecked = flags.ghost
         switches["single"]?.isChecked = flags.single
         switches["redline"]?.isChecked = flags.redline
         switches["bank"]?.isChecked = flags.bank
         switches["kick"]?.isChecked = flags.kick
         switches["snap"]?.isChecked = flags.snap
+        switches["suitFilter"]?.isChecked = flags.suitFilter
         switches["hud"]?.isChecked = flags.hud
-        switches["animate"]?.isChecked = flags.animate
+        switches["animate"]?.isChecked = flags.animate && !flags.solidLines
+        switches["solidLines"]?.isChecked = flags.solidLines
         thickSeek.progress = (settings.lineThickness - 1).coerceIn(0, 9)
+        lineOpacitySeek.progress = ((settings.lineOpacity * 100).toInt() - 15).coerceIn(0, 85)
         opacitySeek.progress = ((settings.overlayOpacity * 100).toInt() - 30).coerceIn(0, 70)
-        val minBallTicks = (PoolAimSettings.MIN_BALL_RADIUS_RATIO * 10000f).roundToInt()
-        val maxBallTicks = (PoolAimSettings.MAX_BALL_RADIUS_RATIO * 10000f).roundToInt()
-        ballSizeSeek.progress = ((settings.ballRadiusRatio * 10000f).roundToInt() - minBallTicks)
-            .coerceIn(0, maxBallTicks - minBallTicks)
         lockButton.text = lockLabel(locked)
+        syncing = false
     }
 
     private fun lockLabel(isLocked: Boolean): String =
@@ -215,6 +233,7 @@ class PoolAimPanelView(
         val sw = Switch(context).apply {
             isChecked = checked
             setOnCheckedChangeListener { _, isChecked ->
+                if (syncing) return@setOnCheckedChangeListener
                 update(isChecked)
                 onFlagsChanged(flags)
             }
