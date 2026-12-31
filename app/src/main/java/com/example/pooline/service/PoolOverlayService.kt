@@ -28,9 +28,12 @@ import androidx.core.app.ServiceCompat
 import com.example.pooline.MainActivity
 import com.example.pooline.core.ArgbFrame
 import com.example.pooline.core.BallMagnetSnapper
+import com.example.pooline.core.BallSuitClassifier
 import com.example.pooline.core.ButtonPositionPrefs
 import com.example.pooline.core.DetectedBall
 import com.example.pooline.core.DockButtonPositions
+import com.example.pooline.core.PlayerSuit
+import com.example.pooline.core.PlayerSuitDetector
 import com.example.pooline.core.PointF2
 import com.example.pooline.core.PoolAimConfig
 import com.example.pooline.core.PoolAimFlags
@@ -38,6 +41,8 @@ import com.example.pooline.core.PoolAimGeometry
 import com.example.pooline.core.PoolAimSettings
 import com.example.pooline.core.PoolAimTheme
 import com.example.pooline.core.Rect4
+import com.example.pooline.core.SuitDetectionResult
+import com.example.pooline.core.SuitSource
 import com.example.pooline.overlay.BallHandleView
 import com.example.pooline.overlay.BallPickOverlayView
 import com.example.pooline.overlay.FloatingMenuButtonView
@@ -118,8 +123,14 @@ class PoolOverlayService : Service() {
     private var cleanPickSnapshot: ArgbFrame? = null
     private var detectedTableBalls: List<DetectedBall> = emptyList()
     private var lastScannedBalls: List<DetectedBall> = emptyList()
+    private var lastAutoSuitResult: SuitDetectionResult = SuitDetectionResult(PlayerSuit.OPEN, SuitSource.FALLBACK_OPEN, 0f)
+    private var lastSuitResult: SuitDetectionResult = SuitDetectionResult(PlayerSuit.OPEN, SuitSource.FALLBACK_OPEN, 0f)
+    private var manualSuitOverride: PlayerSuit? = null
+    private var pickerShowAllOverride: Boolean = false
+    private var lastRackBallCount: Int = 0
     private var scanStale = false
     private var scanInProgress = false
+    private val autoSaveRunnable = Runnable { saveConfig(silent = true) }
 
     private val configFile: File
         get() = File(filesDir, "pool-aim-config.json")
@@ -166,12 +177,23 @@ class PoolOverlayService : Service() {
         updateScreenMetrics()
         val defaults = defaultLandscapeSettings()
         val resetConfig = intent?.getBooleanExtra(EXTRA_RESET_CONFIG, false) ?: false
-        settings = if (resetConfig) defaults else PoolAimConfig.load(configFile, defaults)
+        val loaded = PoolAimConfig.load(configFile, defaults)
+        settings = if (resetConfig) {
+            loaded.copy(
+                tableRect = defaults.tableRect,
+                p1 = defaults.p1,
+                p2 = defaults.p2,
+                marker = defaults.marker
+            )
+        } else {
+            loaded
+        }
+        val noAnim = intent?.getBooleanExtra(EXTRA_NO_ANIMATION, false) ?: false
         settings = settings.copy(
             flags = settings.flags.copy(
                 lines = true,
                 snap = wantShizukuScan,
-                animate = !(intent?.getBooleanExtra(EXTRA_NO_ANIMATION, false) ?: false)
+                animate = if (settings.flags.solidLines) false else !noAnim
             )
         )
 
@@ -414,11 +436,13 @@ class PoolOverlayService : Service() {
 
     /**
      * Takes ONE clean snapshot via Shizuku ONLY when 🎯 is tapped, scans all balls on the table
-     * once, and restores the overlay immediately. Zero continuous capture.
+     * once (plus detects the active player's suit from the top HUD), and restores the overlay immediately.
+     * Zero continuous capture.
      */
-    private fun scanTableOnceThen(onComplete: (ArgbFrame?, List<DetectedBall>, String?) -> Unit) {
+    private fun scanTableOnceThen(onComplete: (ArgbFrame?, List<DetectedBall>, SuitDetectionResult, SuitDetectionResult, String?) -> Unit) {
+        val defaultSuit = SuitDetectionResult(PlayerSuit.OPEN, SuitSource.FALLBACK_OPEN, 0f)
         if (!settings.flags.snap) {
-            onComplete(null, emptyList(), null)
+            onComplete(null, emptyList(), defaultSuit, defaultSuit, null)
             return
         }
         val status = shizukuClient.getStatus()
@@ -428,7 +452,7 @@ class PoolOverlayService : Service() {
                 ShizukuSnapshotClient.Status.PERMISSION_REQUIRED -> "Grant Shizuku in Pooline app for auto-scan"
                 ShizukuSnapshotClient.Status.READY -> null
             }
-            onComplete(null, emptyList(), msg)
+            onComplete(null, emptyList(), defaultSuit, defaultSuit, msg)
             return
         }
 
@@ -442,16 +466,19 @@ class PoolOverlayService : Service() {
                 setOverlayTemporarilyHiddenForScan(false)
                 if (frame == null) {
                     scanInProgress = false
-                    onComplete(null, emptyList(), err ?: "1-shot scan failed — manual tap mode")
+                    onComplete(null, emptyList(), defaultSuit, defaultSuit, err ?: "1-shot scan failed — manual tap mode")
                     return@captureOnce
                 }
                 val tableInFrame = tableRectInFrame(frame)
                 val sw = screenWidth
                 val sh = screenHeight
-                val radiusRatio = settings.ballRadiusRatio
+                val wantSuitFilter = settings.flags.suitFilter
+                val prevAuto = lastAutoSuitResult
+                val prevCount = lastRackBallCount
+                val curOverride = manualSuitOverride
                 if (tableInFrame == null) {
                     scanInProgress = false
-                    onComplete(frame, emptyList(), null)
+                    onComplete(frame, emptyList(), defaultSuit, defaultSuit, null)
                     return@captureOnce
                 }
                 scanExecutor.execute {
@@ -459,12 +486,34 @@ class PoolOverlayService : Service() {
                         frame = frame,
                         tableInFrame = tableInFrame,
                         screenWidth = sw,
-                        screenHeight = sh,
-                        ballRadiusRatio = radiusRatio
+                        screenHeight = sh
                     )
+                    val (autoSuit, resolvedSuit) = if (wantSuitFilter) {
+                        val rawHud = PlayerSuitDetector.detectHudSuit(
+                            frame = frame,
+                            tableInFrame = tableInFrame
+                        )
+                        val auto = PlayerSuitDetector.resolveRackSuit(
+                            hudResult = rawHud,
+                            tableBalls = balls,
+                            previousResult = prevAuto,
+                            previousBallCount = prevCount,
+                            manualOverride = null
+                        )
+                        val resolved = PlayerSuitDetector.resolveRackSuit(
+                            hudResult = rawHud,
+                            tableBalls = balls,
+                            previousResult = prevAuto,
+                            previousBallCount = prevCount,
+                            manualOverride = curOverride
+                        )
+                        auto to resolved
+                    } else {
+                        defaultSuit to defaultSuit
+                    }
                     mainHandler.post {
                         scanInProgress = false
-                        onComplete(frame, balls, null)
+                        onComplete(frame, balls, autoSuit, resolvedSuit, null)
                     }
                 }
             }
@@ -514,16 +563,44 @@ class PoolOverlayService : Service() {
         }
     }
 
+    private fun effectiveActiveSuit(): PlayerSuit =
+        manualSuitOverride ?: lastAutoSuitResult.suit
+
     private fun resolveTapPoint(tapPt: PointF2, allowSnap: Boolean): Pair<PointF2, Boolean> {
         if (!allowSnap || !settings.flags.snap) {
             return tapPt to false
         }
 
-        // 1. Prefer an exact ball center from the 1-shot full-table scan
         val maxSnapDist = (settings.ballRadius * 2.15f).coerceAtLeast(24f)
+        val filterActive = settings.flags.suitFilter && !pickerShowAllOverride
+        val suit = effectiveActiveSuit()
+
+        // 1. Prefer an exact playable ball matching the player's suit (prevents touching opponent balls from stealing snap)
+        if (filterActive) {
+            var nearestTarget: DetectedBall? = null
+            var bestTargetDist = maxSnapDist
+            for (ball in detectedTableBalls) {
+                if (!BallSuitClassifier.isPlayableTarget(ball, suit, filterEnabled = true, showAllOverride = false)) {
+                    continue
+                }
+                val d = hypot((ball.center.x - tapPt.x).toDouble(), (ball.center.y - tapPt.y).toDouble()).toFloat()
+                if (d <= bestTargetDist) {
+                    bestTargetDist = d
+                    nearestTarget = ball
+                }
+            }
+            if (nearestTarget != null) {
+                return nearestTarget.center to true
+            }
+        }
+
+        // 2. Fallback: nearest non-cue scanned ball (tighter radius when suit filter is active so only
+        //    a deliberate direct tap locks onto a non-target ball for combos/safeties)
+        val fallbackSnapDist = if (filterActive) (settings.ballRadius * 1.05f).coerceAtLeast(14f) else maxSnapDist
         var nearest: DetectedBall? = null
-        var bestDist = maxSnapDist
+        var bestDist = fallbackSnapDist
         for (ball in detectedTableBalls) {
+            if (ball.isCueBall) continue
             val d = hypot((ball.center.x - tapPt.x).toDouble(), (ball.center.y - tapPt.y).toDouble()).toFloat()
             if (d <= bestDist) {
                 bestDist = d
@@ -534,17 +611,27 @@ class PoolOverlayService : Service() {
             return nearest.center to true
         }
 
-        // 2. Fallback: local sub-pixel Ball Magnet refinement on the same 1-shot snapshot
+        // 3. Fallback: local sub-pixel Ball Magnet refinement on the same 1-shot snapshot
         val snapFrame = cleanPickSnapshot ?: return tapPt to false
         val tableInFrame = tableRectInFrame(snapFrame) ?: return tapPt to false
-        return BallMagnetSnapper.snapToBallCenter(
+        val (snapped, hit) = BallMagnetSnapper.snapToBallCenter(
             frame = snapFrame,
             tableInFrame = tableInFrame,
             tapInScreen = tapPt,
             screenWidth = screenWidth,
-            screenHeight = screenHeight,
-            ballRadiusRatio = settings.ballRadiusRatio
+            screenHeight = screenHeight
         )
+        // Do not let local magnet silently pull onto a known non-target ball while suit filter is active
+        if (hit && filterActive && detectedTableBalls.isNotEmpty()) {
+            val pulledOntoNonTarget = detectedTableBalls.any { b ->
+                !BallSuitClassifier.isPlayableTarget(b, suit, filterEnabled = true, showAllOverride = false) &&
+                    hypot((b.center.x - snapped.x).toDouble(), (b.center.y - snapped.y).toDouble()) < settings.ballRadius * 1.5f
+            }
+            if (pulledOntoNonTarget) {
+                return tapPt to false
+            }
+        }
+        return snapped to hit
     }
 
     // ---------------- Overlays & Controls ----------------
@@ -557,6 +644,7 @@ class PoolOverlayService : Service() {
         val canvas = PoolAimOverlayView(this).apply {
             this.settings = this@PoolOverlayService.settings
             this.scannedBalls = this@PoolOverlayService.lastScannedBalls
+            this.activeSuit = this@PoolOverlayService.effectiveActiveSuit()
             this.locked = this@PoolOverlayService.locked
         }
         val canvasParams = WindowManager.LayoutParams(
@@ -710,10 +798,10 @@ class PoolOverlayService : Service() {
                 val raw = PointF2(settings.marker.x + dx * 0.5f, settings.marker.y + dy * 0.5f)
                 val clamped = PoolAimGeometry.clampToRect(raw, settings.tableRect)
                 settings = settings.copy(marker = clamped)
-                // Mark previous scan obstacles stale if marker is dragged far from any scanned ball
+                // Mark previous scan obstacles stale only if marker is dragged far from any scanned ball
                 if (lastScannedBalls.isNotEmpty() && !scanStale) {
                     val nearAnyScanned = lastScannedBalls.any {
-                        PoolAimGeometry.dist(it.center, clamped) <= settings.ballRadius * 1.85f
+                        PoolAimGeometry.dist(it.center, clamped) <= settings.ballRadius * 2.50f
                     }
                     if (!nearAnyScanned) {
                         scanStale = true
@@ -748,13 +836,24 @@ class PoolOverlayService : Service() {
             toggleUserHideOverlay()
         }
         closePanel()
-        scanTableOnceThen { snapshot, balls, note ->
+        scanTableOnceThen { snapshot, balls, autoSuit, suitResult, note ->
             cleanPickSnapshot = snapshot
             detectedTableBalls = balls
             lastScannedBalls = balls
+            // If resolveRackSuit auto-reset override on a new rack, clear stored override too
+            if (suitResult.source != SuitSource.MANUAL_OVERRIDE) {
+                manualSuitOverride = null
+            }
+            pickerShowAllOverride = false
+            lastAutoSuitResult = autoSuit
+            lastSuitResult = suitResult
+            if (balls.isNotEmpty()) {
+                lastRackBallCount = balls.size
+            }
             scanStale = false
             overlayView?.scanStale = false
             overlayView?.scannedBalls = balls
+            overlayView?.activeSuit = effectiveActiveSuit()
             if (note != null) {
                 overlayView?.showToast(note)
             }
@@ -770,7 +869,20 @@ class PoolOverlayService : Service() {
             ballRadius = settings.ballRadius,
             accentColor = settings.colorArgb,
             detectedBalls = detectedTableBalls,
+            detectedSuit = lastAutoSuitResult.suit,
+            suitSource = lastAutoSuitResult.source,
+            initialManualOverride = manualSuitOverride,
+            initialShowAllOverride = pickerShowAllOverride,
+            suitFilterEnabled = settings.flags.suitFilter,
+            allowCombo = settings.flags.combo,
+            allowBank = settings.flags.bank,
+            allowKick = settings.flags.kick,
             overlayOrigin = { overlayOriginOnScreen() },
+            onSuitSelectionChanged = { overrideSuit, showAll ->
+                manualSuitOverride = overrideSuit
+                pickerShowAllOverride = showAll
+                overlayView?.activeSuit = effectiveActiveSuit()
+            },
             onPreviewPoint = { pt, allowSnap ->
                 val (snapped, _) = resolveTapPoint(pt, allowSnap)
                 val clamped = PoolAimGeometry.clampToRect(snapped, settings.tableRect)
@@ -852,19 +964,17 @@ class PoolOverlayService : Service() {
             onThicknessChanged = { t ->
                 settings = settings.copy(lineThickness = t.coerceIn(1, 10))
                 overlayView?.settings = settings
+                scheduleAutoSave()
+            },
+            onLineOpacityChanged = { op ->
+                settings = settings.copy(lineOpacity = op.coerceIn(0.15f, 1.0f))
+                overlayView?.settings = settings
+                scheduleAutoSave()
             },
             onOpacityChanged = { op ->
                 settings = settings.copy(overlayOpacity = op.coerceIn(0.3f, 1.0f))
                 overlayView?.settings = settings
-            },
-            onBallRadiusRatioChanged = { ratio ->
-                settings = settings.copy(
-                    ballRadiusRatio = ratio.coerceIn(
-                        PoolAimSettings.MIN_BALL_RADIUS_RATIO,
-                        PoolAimSettings.MAX_BALL_RADIUS_RATIO
-                    )
-                )
-                overlayView?.settings = settings
+                scheduleAutoSave()
             },
             onThemeSelected = { theme -> applyTheme(theme) },
             onPickBall = { openBallPicker() },
@@ -881,8 +991,23 @@ class PoolOverlayService : Service() {
     }
 
     private fun closePanel() {
+        if (panelView != null) {
+            flushAutoSave()
+        }
         panelView?.let { safeRemoveView(it) }
         panelView = null
+    }
+
+    private fun scheduleAutoSave(delayMs: Long = 250L) {
+        mainHandler.removeCallbacks(autoSaveRunnable)
+        mainHandler.postDelayed(autoSaveRunnable, delayMs)
+    }
+
+    private fun flushAutoSave() {
+        mainHandler.removeCallbacks(autoSaveRunnable)
+        if (::settings.isInitialized) {
+            saveConfig(silent = true)
+        }
     }
 
     private fun onFlagsChanged(newFlags: PoolAimFlags) {
@@ -895,6 +1020,7 @@ class PoolOverlayService : Service() {
         val linesChanged = adjusted.lines != settings.flags.lines
         settings = settings.copy(flags = adjusted)
         overlayView?.settings = settings
+        scheduleAutoSave()
         if (linesChanged) {
             if (adjusted.lines && markerHandle == null) {
                 addMarkerHandle()
@@ -908,6 +1034,7 @@ class PoolOverlayService : Service() {
         settings = settings.copy(colorArgb = theme.rgbInt)
         markerHandle?.setAccentColor(theme.rgbInt)
         overlayView?.settings = settings
+        scheduleAutoSave()
         overlayView?.showToast("Theme: ${theme.name}")
     }
 
@@ -1007,6 +1134,7 @@ class PoolOverlayService : Service() {
     private fun syncAllViews() {
         overlayView?.settings = settings
         overlayView?.scannedBalls = lastScannedBalls
+        overlayView?.activeSuit = effectiveActiveSuit()
         overlayView?.scanStale = scanStale
         val half = handleSizePx / 2
         markerParams?.let {
@@ -1092,6 +1220,7 @@ class PoolOverlayService : Service() {
 
     override fun onDestroy() {
         setRunningState(false)
+        flushAutoSave()
         saveButtonPositions()
         mainHandler.removeCallbacks(gameWatchdogRunnable)
         scanExecutor.shutdownNow()
