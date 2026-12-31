@@ -12,11 +12,13 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.pooline.core.BallShotAvailability
 import com.example.pooline.core.BallSuitClassifier
 import com.example.pooline.core.BallType
 import com.example.pooline.core.DetectedBall
 import com.example.pooline.core.PlayerSuit
 import com.example.pooline.core.PointF2
+import com.example.pooline.core.PoolAimGeometry
 import com.example.pooline.core.Rect4
 import com.example.pooline.core.SuitSource
 import kotlin.math.hypot
@@ -41,6 +43,9 @@ class BallPickOverlayView(
     private val initialManualOverride: PlayerSuit? = null,
     private val initialShowAllOverride: Boolean = false,
     private val suitFilterEnabled: Boolean = true,
+    private val allowCombo: Boolean = true,
+    private val allowBank: Boolean = true,
+    private val allowKick: Boolean = true,
     private val overlayOrigin: () -> Pair<Int, Int>,
     private val onSuitSelectionChanged: (manualOverride: PlayerSuit?, showAll: Boolean) -> Unit = { _, _ -> },
     private val onPreviewPoint: (PointF2, Boolean) -> PointF2,
@@ -54,6 +59,7 @@ class BallPickOverlayView(
     private val pickCanvas = PickCanvasView(context)
     private lateinit var hintTextView: TextView
     private val chipViews = LinkedHashMap<String, TextView>()
+    private var ballAvailability: Map<PointF2, BallShotAvailability> = emptyMap()
 
     private val effectiveSuit: PlayerSuit
         get() = manualOverride ?: detectedSuit
@@ -174,7 +180,48 @@ class BallPickOverlayView(
         pickCanvas.invalidate()
     }
 
+    private fun recomputeShotAvailability() {
+        val cue = detectedBalls.firstOrNull { it.isCueBall }?.center
+        if (cue == null || detectedBalls.size < 2) {
+            ballAvailability = emptyMap()
+            return
+        }
+        val suit = effectiveSuit
+        val filterForCombo = suitFilterEnabled && !showAllOverride
+        val allObstacles = detectedBalls.map { it.center }
+        val map = HashMap<PointF2, BallShotAvailability>(detectedBalls.size)
+        for (ball in detectedBalls) {
+            if (!BallSuitClassifier.isPlayableTarget(ball, suit, suitFilterEnabled, showAllOverride)) {
+                continue
+            }
+            val partners = if (allowCombo) {
+                BallSuitClassifier.eligibleComboPartners(
+                    balls = detectedBalls,
+                    selectedBall = ball.center,
+                    suit = suit,
+                    filterEnabled = filterForCombo,
+                    ballRadius = ballRadius
+                )
+            } else {
+                emptyList()
+            }
+            map[ball.center] = PoolAimGeometry.evaluateBallShotAvailability(
+                cue = cue,
+                ball = ball.center,
+                eligibleComboPartners = partners,
+                rect = tableRect,
+                ballRadius = ballRadius,
+                allObstacles = allObstacles,
+                allowCombo = allowCombo,
+                allowBank = allowBank,
+                allowKick = allowKick
+            )
+        }
+        ballAvailability = map
+    }
+
     private fun refreshUi() {
+        recomputeShotAvailability()
         val highlightedCount = detectedBalls.count {
             BallSuitClassifier.isPlayableTarget(it, effectiveSuit, suitFilterEnabled, showAllOverride)
         }
@@ -242,6 +289,24 @@ class BallPickOverlayView(
             style = Paint.Style.FILL
             color = Color.argb(245, 251, 191, 36)
         }
+        private val comboBankRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.8f * density
+            color = Color.argb(230, 251, 191, 36)
+        }
+        private val comboBankDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(230, 251, 191, 36)
+        }
+        private val snookeredRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.2f * density
+            color = Color.argb(95, 148, 163, 184)
+        }
+        private val snookeredDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(95, 148, 163, 184)
+        }
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 1.8f * density
@@ -259,27 +324,27 @@ class BallPickOverlayView(
 
             val r = ballRadius.coerceAtLeast(6f * density)
             val suit = effectiveSuit
+            // Strictly highlight ONLY the player's confidently matched playable object balls,
+            // color-coded by cue-verified shot availability (emerald=direct, gold=combo/bank/kick, dim=snookered).
             for (ball in detectedBalls) {
                 if (!BallSuitClassifier.isPlayableTarget(ball, suit, suitFilterEnabled, showAllOverride)) {
                     continue
                 }
                 val isEightTarget = ball.ballType == BallType.EIGHT_BALL &&
                     suit == PlayerSuit.EIGHT_BALL && !showAllOverride
-                canvas.drawCircle(
-                    ball.center.x,
-                    ball.center.y,
-                    r * 1.15f,
-                    if (isEightTarget) eightBallRingPaint else detectedRingPaint
-                )
-                canvas.drawCircle(
-                    ball.center.x,
-                    ball.center.y,
-                    2.2f * density,
-                    if (isEightTarget) eightBallDotPaint else detectedDotPaint
-                )
+                val avail = ballAvailability[ball.center]
+                val (ringP, dotP) = when {
+                    isEightTarget && avail != BallShotAvailability.NONE -> eightBallRingPaint to eightBallDotPaint
+                    avail == BallShotAvailability.COMBO_OR_BANK -> comboBankRingPaint to comboBankDotPaint
+                    avail == BallShotAvailability.NONE -> snookeredRingPaint to snookeredDotPaint
+                    else -> detectedRingPaint to detectedDotPaint
+                }
+                canvas.drawCircle(ball.center.x, ball.center.y, r * 1.15f, ringP)
+                canvas.drawCircle(ball.center.x, ball.center.y, 2.2f * density, dotP)
             }
 
             val pt = currentPt ?: return
+            // Exact ball-sized inner ring + outer crosshair ticks so the ball stays 100% visible
             val outerR = r + 14f * density
             canvas.drawCircle(pt.x, pt.y, r, ringPaint)
             canvas.drawCircle(pt.x, pt.y, outerR, crosshairPaint)
@@ -316,6 +381,7 @@ class BallPickOverlayView(
                         nudging = true
                     }
                     if (nudging) {
+                        // 0.45x fine micro-nudge speed so user can center dead-on manually
                         val pt = PointF2(
                             (anchor.x + dx * 0.45f).coerceIn(tableRect.left, tableRect.right),
                             (anchor.y + dy * 0.45f).coerceIn(tableRect.top, tableRect.bottom)
