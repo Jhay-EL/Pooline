@@ -37,6 +37,7 @@ data class PoolAimSettings(
     val flags: PoolAimFlags = PoolAimFlags(),
     val lineThickness: Int = 3,
     val overlayOpacity: Float = 0.95f,
+    val lineOpacity: Float = 1.0f,
     val colorArgb: Int = PoolAimThemes.THEMES[2].rgbInt // Cyber Cyan: high-contrast & ignored by white cue tracker
 ) {
     /** Unified fixed source of truth for ball radius across geometry, vision, and overlay rendering. */
@@ -139,7 +140,8 @@ object PoolAimConfig {
             appendLine("  },")
             appendLine("  \"visuals\": {")
             appendLine("    \"thickness\": ${s.lineThickness.coerceIn(1, 10)},")
-            appendLine("    \"opacity\": ${s.overlayOpacity.coerceIn(0.3f, 1.0f)}")
+            appendLine("    \"opacity\": ${s.overlayOpacity.coerceIn(0.3f, 1.0f)},")
+            appendLine("    \"line_opacity\": ${s.lineOpacity.coerceIn(0.15f, 1.0f)}")
             appendLine("  },")
             appendLine("  \"color\": [$r, $g, $b, $a]")
             append("}")
@@ -187,6 +189,7 @@ object PoolAimConfig {
         val visualsMap = root["visuals"] as? Map<*, *>
         val thickness = parseNum(visualsMap?.get("thickness"), 1f, 10f)?.toInt() ?: fallback.lineThickness
         val opacity = parseNum(visualsMap?.get("opacity"), 0.3f, 1.0f) ?: fallback.overlayOpacity
+        val lineOpacity = parseNum(visualsMap?.get("line_opacity"), 0.15f, 1.0f) ?: fallback.lineOpacity
         val colorArgb = parseColor(root["color"]) ?: fallback.colorArgb
 
         return PoolAimSettings(
@@ -198,6 +201,7 @@ object PoolAimConfig {
             flags = flags,
             lineThickness = thickness,
             overlayOpacity = opacity,
+            lineOpacity = lineOpacity,
             colorArgb = colorArgb
         )
     }
