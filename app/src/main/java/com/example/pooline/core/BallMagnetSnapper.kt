@@ -29,7 +29,10 @@ data class DetectedBall(
     val center: PointF2,
     val confidence: Float,
     val isCueBall: Boolean = false,
-    val estimatedRadiusPx: Float = 0f
+    val estimatedRadiusPx: Float = 0f,
+    val ballType: BallType = if (isCueBall) BallType.CUE else BallType.UNKNOWN,
+    val typeConfidence: Float = 0f,
+    val stripeScore: Float = 0f
 )
 
 /**
@@ -208,7 +211,7 @@ object BallMagnetSnapper {
             }
         }
 
-        return accepted.mapIndexed { idx, a ->
+        val rawBalls = accepted.mapIndexed { idx, a ->
             DetectedBall(
                 center = PointF2(a.frameX / sx, a.frameY / sy),
                 confidence = a.votes,
@@ -216,6 +219,13 @@ object BallMagnetSnapper {
                 estimatedRadiusPx = a.radiusFrame / sx
             )
         }
+        return BallSuitClassifier.classifyTableBalls(
+            frame = frame,
+            balls = rawBalls,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            fallbackRadiusFrame = ballR
+        )
     }
 
     /**
