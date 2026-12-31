@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.MotionEvent
@@ -11,15 +12,22 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.pooline.core.BallSuitClassifier
+import com.example.pooline.core.BallType
 import com.example.pooline.core.DetectedBall
+import com.example.pooline.core.PlayerSuit
 import com.example.pooline.core.PointF2
 import com.example.pooline.core.Rect4
+import com.example.pooline.core.SuitSource
 import kotlin.math.hypot
 
 /**
  * Precision 1-shot scanned ball selector & micro-nudge overlay:
- * - Highlights every ball found during the 1-time Shizuku table scan with subtle target rings.
- * - Quick tap snaps dead-center onto the tapped ball (using scanned centers or local magnet).
+ * - Highlights ONLY the active player's confidently matched playable object balls
+ *   (hiding cue ball, opponent balls, non-target 8-ball, and low-confidence detections).
+ * - Includes compact 1-tap override chips (Auto / All / Solids / Stripes / 8) that update
+ *   highlights instantaneously without re-scanning.
+ * - Quick tap snaps dead-center onto the tapped ball (preferring playable target balls).
  * - Hold & slide engages 0.45× fine-precision micro-nudge for manual pixel-level positioning.
  */
 class BallPickOverlayView(
@@ -28,36 +36,50 @@ class BallPickOverlayView(
     private val ballRadius: Float,
     private val accentColor: Int,
     private val detectedBalls: List<DetectedBall> = emptyList(),
+    private val detectedSuit: PlayerSuit = PlayerSuit.OPEN,
+    private val suitSource: SuitSource = SuitSource.FALLBACK_OPEN,
+    private val initialManualOverride: PlayerSuit? = null,
+    private val initialShowAllOverride: Boolean = false,
+    private val suitFilterEnabled: Boolean = true,
     private val overlayOrigin: () -> Pair<Int, Int>,
+    private val onSuitSelectionChanged: (manualOverride: PlayerSuit?, showAll: Boolean) -> Unit = { _, _ -> },
     private val onPreviewPoint: (PointF2, Boolean) -> PointF2,
     private val onConfirmPoint: (PointF2, Boolean) -> Unit,
     private val onCancel: () -> Unit
 ) : FrameLayout(context) {
 
+    private var manualOverride: PlayerSuit? = initialManualOverride
+    private var showAllOverride: Boolean = initialShowAllOverride
+
+    private val pickCanvas = PickCanvasView(context)
+    private lateinit var hintTextView: TextView
+    private val chipViews = LinkedHashMap<String, TextView>()
+
+    private val effectiveSuit: PlayerSuit
+        get() = manualOverride ?: detectedSuit
+
     init {
-        addView(PickCanvasView(context), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(pickCanvas, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         val density = resources.displayMetrics.density
-        val bar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((14 * density).toInt(), (8 * density).toInt(), (14 * density).toInt(), (8 * density).toInt())
+        val barContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((14 * density).toInt(), (7 * density).toInt(), (14 * density).toInt(), (7 * density).toInt())
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = 22 * density
+                cornerRadius = 20 * density
                 setColor(Color.argb(235, 13, 18, 30))
                 setStroke((1 * density).toInt(), Color.argb(160, 16, 185, 129))
             }
         }
 
-        val hintText = if (detectedBalls.isNotEmpty()) {
-            "🎯 ${detectedBalls.size} balls scanned · Tap a ball to lock · Slide to nudge"
-        } else {
-            "🎯 Tap a ball · Hold & slide to micro-center · Release to lock"
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
-        val hint = TextView(context).apply {
-            text = hintText
+        hintTextView = TextView(context).apply {
             textSize = 12f
             setTextColor(Color.WHITE)
             setPadding(0, 0, (12 * density).toInt(), 0)
@@ -66,20 +88,129 @@ class BallPickOverlayView(
             text = "Cancel"
             textSize = 12f
             setTextColor(Color.rgb(248, 113, 113))
-            setPadding((10 * density).toInt(), (4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt())
+            setPadding((10 * density).toInt(), (3 * density).toInt(), (4 * density).toInt(), (3 * density).toInt())
             setOnClickListener { onCancel() }
         }
-        bar.addView(hint)
-        bar.addView(cancel)
+        topRow.addView(hintTextView)
+        topRow.addView(cancel)
+        barContainer.addView(topRow)
+
+        if (suitFilterEnabled && detectedBalls.isNotEmpty()) {
+            val chipRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, (5 * density).toInt(), 0, (1 * density).toInt())
+            }
+            addChip(chipRow, "auto", autoChipLabel()) {
+                manualOverride = null
+                showAllOverride = false
+                applySelectionChange()
+            }
+            addChip(chipRow, "all", "All") {
+                manualOverride = null
+                showAllOverride = true
+                applySelectionChange()
+            }
+            addChip(chipRow, "solids", "● Solids") {
+                manualOverride = PlayerSuit.SOLIDS
+                showAllOverride = false
+                applySelectionChange()
+            }
+            addChip(chipRow, "stripes", "◐ Stripes") {
+                manualOverride = PlayerSuit.STRIPES
+                showAllOverride = false
+                applySelectionChange()
+            }
+            addChip(chipRow, "eight", "🎱 8") {
+                manualOverride = PlayerSuit.EIGHT_BALL
+                showAllOverride = false
+                applySelectionChange()
+            }
+            barContainer.addView(chipRow)
+        }
 
         val params = LayoutParams(
             LayoutParams.WRAP_CONTENT,
             LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL
         ).apply {
-            topMargin = (34 * density).toInt()
+            topMargin = (26 * density).toInt()
         }
-        addView(bar, params)
+        addView(barContainer, params)
+        refreshUi()
+    }
+
+    private fun autoChipLabel(): String {
+        val prefix = if (suitSource == SuitSource.AUTO_HUD || suitSource == SuitSource.CACHED_RACK) "✨ Auto" else "Auto"
+        return when (detectedSuit) {
+            PlayerSuit.SOLIDS -> "$prefix: ●"
+            PlayerSuit.STRIPES -> "$prefix: ◐"
+            PlayerSuit.EIGHT_BALL -> "$prefix: 8"
+            PlayerSuit.OPEN -> "$prefix: Open"
+        }
+    }
+
+    private fun addChip(parent: LinearLayout, key: String, label: String, onClick: () -> Unit) {
+        val density = resources.displayMetrics.density
+        val tv = TextView(context).apply {
+            text = label
+            textSize = 10.5f
+            setPadding((8 * density).toInt(), (3 * density).toInt(), (8 * density).toInt(), (3 * density).toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = (5 * density).toInt()
+            }
+            setOnClickListener { onClick() }
+        }
+        chipViews[key] = tv
+        parent.addView(tv)
+    }
+
+    private fun applySelectionChange() {
+        onSuitSelectionChanged(manualOverride, showAllOverride)
+        refreshUi()
+        pickCanvas.invalidate()
+    }
+
+    private fun refreshUi() {
+        val highlightedCount = detectedBalls.count {
+            BallSuitClassifier.isPlayableTarget(it, effectiveSuit, suitFilterEnabled, showAllOverride)
+        }
+        hintTextView.text = when {
+            detectedBalls.isEmpty() -> "🎯 Tap a ball · Hold & slide to micro-center · Release to lock"
+            !suitFilterEnabled || showAllOverride -> "🎯 $highlightedCount balls · Tap a ball to lock · Slide to nudge"
+            effectiveSuit == PlayerSuit.SOLIDS -> "● Solids ($highlightedCount) · Tap your ball · Slide to nudge"
+            effectiveSuit == PlayerSuit.STRIPES -> "◐ Stripes ($highlightedCount) · Tap your ball · Slide to nudge"
+            effectiveSuit == PlayerSuit.EIGHT_BALL -> "🎱 8-Ball ($highlightedCount) · Tap to lock · Slide to nudge"
+            else -> "🎯 Open Table ($highlightedCount) · Tap a ball · Slide to nudge"
+        }
+
+        val activeKey = when {
+            showAllOverride -> "all"
+            manualOverride == null -> "auto"
+            manualOverride == PlayerSuit.SOLIDS -> "solids"
+            manualOverride == PlayerSuit.STRIPES -> "stripes"
+            manualOverride == PlayerSuit.EIGHT_BALL -> "eight"
+            else -> "auto"
+        }
+        val density = resources.displayMetrics.density
+        for ((key, tv) in chipViews) {
+            val active = key == activeKey
+            tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            tv.setTextColor(if (active) Color.rgb(4, 18, 11) else Color.rgb(203, 213, 225))
+            tv.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 11f * density
+                if (active) {
+                    setColor(Color.rgb(52, 211, 153))
+                } else {
+                    setColor(Color.argb(36, 255, 255, 255))
+                    setStroke((1 * density).toInt(), Color.argb(55, 148, 163, 184))
+                }
+            }
+        }
     }
 
     private inner class PickCanvasView(context: Context) : View(context) {
@@ -93,25 +224,23 @@ class BallPickOverlayView(
         private val scrimPaint = Paint().apply {
             color = Color.argb(10, 0, 0, 0)
         }
-        private val cueLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = 9.5f * density
-            color = Color.argb(235, 56, 189, 248)
-            setShadowLayer(2f * density, 0f, 0f, Color.BLACK)
-        }
         private val detectedRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 1.6f * density
-            color = Color.argb(200, 52, 211, 153)
+            strokeWidth = 1.8f * density
+            color = Color.argb(220, 52, 211, 153)
         }
         private val detectedDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            color = Color.argb(210, 52, 211, 153)
+            color = Color.argb(225, 52, 211, 153)
         }
-        private val cueRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val eightBallRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 2.0f * density
-            color = Color.argb(235, 56, 189, 248)
+            strokeWidth = 2.2f * density
+            color = Color.argb(245, 251, 191, 36)
+        }
+        private val eightBallDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(245, 251, 191, 36)
         }
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -129,18 +258,28 @@ class BallPickOverlayView(
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
 
             val r = ballRadius.coerceAtLeast(6f * density)
-            // Draw crisp rings around every ball found by the 1-shot table scan
+            val suit = effectiveSuit
             for (ball in detectedBalls) {
-                val p = if (ball.isCueBall) cueRingPaint else detectedRingPaint
-                canvas.drawCircle(ball.center.x, ball.center.y, r * 1.15f, p)
-                canvas.drawCircle(ball.center.x, ball.center.y, 2.2f * density, detectedDotPaint)
-                if (ball.isCueBall) {
-                    canvas.drawText("CUE", ball.center.x, ball.center.y - r * 1.35f, cueLabelPaint)
+                if (!BallSuitClassifier.isPlayableTarget(ball, suit, suitFilterEnabled, showAllOverride)) {
+                    continue
                 }
+                val isEightTarget = ball.ballType == BallType.EIGHT_BALL &&
+                    suit == PlayerSuit.EIGHT_BALL && !showAllOverride
+                canvas.drawCircle(
+                    ball.center.x,
+                    ball.center.y,
+                    r * 1.15f,
+                    if (isEightTarget) eightBallRingPaint else detectedRingPaint
+                )
+                canvas.drawCircle(
+                    ball.center.x,
+                    ball.center.y,
+                    2.2f * density,
+                    if (isEightTarget) eightBallDotPaint else detectedDotPaint
+                )
             }
 
             val pt = currentPt ?: return
-            // Exact ball-sized inner ring + outer crosshair ticks so the ball stays 100% visible
             val outerR = r + 14f * density
             canvas.drawCircle(pt.x, pt.y, r, ringPaint)
             canvas.drawCircle(pt.x, pt.y, outerR, crosshairPaint)
@@ -177,7 +316,6 @@ class BallPickOverlayView(
                         nudging = true
                     }
                     if (nudging) {
-                        // 0.45x fine micro-nudge speed so user can center dead-on manually
                         val pt = PointF2(
                             (anchor.x + dx * 0.45f).coerceIn(tableRect.left, tableRect.right),
                             (anchor.y + dy * 0.45f).coerceIn(tableRect.top, tableRect.bottom)
