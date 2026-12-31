@@ -83,7 +83,7 @@ data class DirectPocketLine(
     val isBlocked: Boolean get() = blockReason != ShotBlockReason.CLEAR
     val isPlayableWithCue: Boolean
         get() = !isBlocked && !cueBlocked &&
-            (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_PLAYABLE_CUT_DEG)
+            (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_BANK_CUT_DEG)
 }
 
 data class EvaluatedBankPocketLine(
@@ -101,7 +101,7 @@ data class EvaluatedBankPocketLine(
     val isBlocked: Boolean get() = blockReason != ShotBlockReason.CLEAR
     val isPlayableWithCue: Boolean
         get() = !isBlocked && !cueBlocked &&
-            (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_PLAYABLE_CUT_DEG)
+            (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_BANK_CUT_DEG)
 }
 
 data class KickShotInfo(
@@ -139,7 +139,8 @@ data class PocketSnapState(
 object PoolAimGeometry {
 
     private const val EPS = 1e-3f
-    const val MAX_PLAYABLE_CUT_DEG = 80f
+    const val MAX_PLAYABLE_CUT_DEG = 78f
+    const val MAX_BANK_CUT_DEG = 72f
     private const val SIDE_POCKET_JAW_HALF_RADII = 2.05f
     private const val CORNER_POCKET_JAW_OFFSET_RADII = 2.35f
     private const val BALL_CLEARANCE_FACTOR = 2.00f
@@ -326,6 +327,21 @@ object PoolAimGeometry {
         )
 
     /**
+     * Exact physical cut angle between the cue ball's impact vector (`cue -> ghostBall`) and the
+     * object ball's line (`obj -> target`). Remains exact at close range (`3R..6R`) and guarantees
+     * `<= 90°` iff the cue ball approaches `ghostBall` from the playable hemisphere without first
+     * clipping `obj`.
+     */
+    fun trueCutAngle(cue: PointF2, obj: PointF2, target: PointF2, ballRadius: Float): Float {
+        val gb = ghostBall(obj, target, ballRadius)
+        if (dist(cue, gb) < 1e-3f) return cutAngle(cue, obj, target)
+        return angleBetween(
+            PointF2(gb.x - cue.x, gb.y - cue.y),
+            PointF2(target.x - obj.x, target.y - obj.y)
+        )
+    }
+
+    /**
      * Pick the pocket with the smallest (easiest) cut angle for the object ball (no obstacles).
      */
     fun bestPocket(
@@ -404,7 +420,7 @@ object PoolAimGeometry {
         for (i in entries.indices) {
             val entry = entries[i]
             if (dist(obj, entry) <= 2f * ballRadius) continue
-            val angle = cutAngle(cue, obj, entry)
+            val angle = trueCutAngle(cue, obj, entry, ballRadius)
             if (angle > maxCut) continue
 
             val ghost = ghostBall(obj, entry, ballRadius)
@@ -528,7 +544,7 @@ object PoolAimGeometry {
 
         for (i in entries.indices) {
             val entry = entries[i]
-            val cutDeg = validCue?.let { cutAngle(it, ball, entry) }
+            val cutDeg = validCue?.let { trueCutAngle(it, ball, entry, ballRadius) }
             val ghost = if (validCue != null && cutDeg != null && cutDeg <= MAX_PLAYABLE_CUT_DEG) {
                 ghostBall(ball, entry, ballRadius)
             } else {
@@ -649,8 +665,8 @@ object PoolAimGeometry {
 
         for (b in banks) {
             val entry = entries[b.pocketIndex]
-            val cutDeg = validCue?.let { cutAngle(it, ball, b.railHit) }
-            val ghost = if (validCue != null && cutDeg != null && cutDeg <= MAX_PLAYABLE_CUT_DEG) {
+            val cutDeg = validCue?.let { trueCutAngle(it, ball, b.railHit, ballRadius) }
+            val ghost = if (validCue != null && cutDeg != null && cutDeg <= MAX_BANK_CUT_DEG) {
                 ghostBall(ball, b.railHit, ballRadius)
             } else {
                 null
@@ -923,7 +939,7 @@ object PoolAimGeometry {
         rect: Rect4,
         ballRadius: Float,
         obstacles: List<PointF2>,
-        maxCut: Float = 72f
+        maxCut: Float = MAX_BANK_CUT_DEG
     ): Triple<Int, PointF2, Float>? {
         val otherBalls = filterOtherBalls(obstacles, cue, obj, ballRadius)
         val clearance = ballRadius * BALL_CLEARANCE_FACTOR
@@ -948,7 +964,7 @@ object PoolAimGeometry {
                 if (pockets.any { dist(railHit, it) < ballRadius * 2.15f }) continue
                 if (dist(railHit, entry) < ballRadius * 2.5f || dist(obj, railHit) < ballRadius * 1.5f) continue
 
-                val angle = cutAngle(cue, obj, railHit)
+                val angle = trueCutAngle(cue, obj, railHit, ballRadius)
                 if (angle > maxCut) continue
 
                 val ghost = ghostBall(obj, railHit, ballRadius)
@@ -1016,7 +1032,7 @@ object PoolAimGeometry {
                 if (pockets.any { dist(railHit, it) < ballRadius * 2.15f }) continue
                 if (dist(cue, railHit) < ballRadius * 1.5f || dist(railHit, ghost) < ballRadius * 1.5f) continue
 
-                val angle = cutAngle(railHit, obj, entry)
+                val angle = trueCutAngle(railHit, obj, entry, ballRadius)
                 if (angle > maxCut) continue
 
                 // Make sure neither leg hits another ball (and leg 1 doesn't prematurely clip obj)
