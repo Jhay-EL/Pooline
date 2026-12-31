@@ -280,4 +280,110 @@ class PoolAimGeometryTest {
         assertNotNull("Should find a clear shot or 1-rail kick around snooker", shot)
         assertNotNull("Kick fallback should bounce off a cushion rail", shot!!.kickRailHit)
     }
+
+    @Test
+    fun filtersImpossibleBackCutsAndFindsShortRailSideBank() {
+        // Real geometry from user screenshot (1280x594 frame)
+        val table = Rect4(242f, 136f, 1026f, 543f)
+        val ballR = table.width * PoolAimSettings.DEFAULT_BALL_RADIUS_RATIO
+        val cue = PointF2(670f, 170.6f)
+        val green6 = PointF2(346.7f, 319.9f)
+        val obstacles = listOf(
+            cue,
+            green6,
+            PointF2(642.5f, 237.7f), // 14-stripe
+            PointF2(678.2f, 341.1f), // 8-ball
+            PointF2(733.1f, 510.2f), // 5-orange
+            PointF2(741.7f, 479.0f), // 15-stripe
+            PointF2(940.5f, 499.3f), // 3-red
+            PointF2(958.1f, 184.0f)  // 10-stripe
+        )
+
+        val direct = PoolAimGeometry.evaluateDirectPocketLines(green6, table, ballR, obstacles, cueBall = cue)
+        val playableDirect = direct.filter { it.isPlayableWithCue }
+        assertEquals("Only bottom-left corner (P3) should be playable from top-center cue", 1, playableDirect.size)
+        assertEquals(3, playableDirect[0].pocketIndex)
+        assertFalse("Top-side pocket (172 deg back-cut) must NOT be playable", direct[1].isPlayableWithCue)
+        assertFalse("Top-left corner (87 deg back-cut) must NOT be playable", direct[0].isPlayableWithCue)
+        assertFalse("Bottom-side pocket (117 deg back-cut) must NOT be playable", direct[4].isPlayableWithCue)
+
+        // Bottom-rail -> Top-Left corner (P0) bank is clear and jaw-safe; shallow side-jaw banks are rejected
+        val banks = PoolAimGeometry.evaluateBankPocketLines(green6, table, ballR, obstacles, cueBall = cue)
+        val playableBanks = banks.filter { it.isPlayableWithCue }
+        assertTrue(
+            "Should find playable bottom-rail -> top-left (P0) bank",
+            playableBanks.any { it.bank.pocketIndex == 0 }
+        )
+
+        // Short-rail-to-side-pocket bank with steep jaw-clear approach (ball near bottom-left -> left rail -> top-side P1)
+        val steepBankBall = PointF2(420f, 490f)
+        val steepCue = PointF2(600f, 505f)
+        val shortRailBanks = PoolAimGeometry.evaluateBankPocketLines(
+            steepBankBall, table, ballR, listOf(steepCue, steepBankBall), cueBall = steepCue
+        )
+        assertTrue(
+            "Should include steep jaw-clear short-rail -> top-side (P1) bank",
+            shortRailBanks.any { it.isPlayableWithCue && it.bank.pocketIndex == 1 && it.bank.railHit.x < table.left + ballR * 2f }
+        )
+    }
+
+    @Test
+    fun evaluatesLegalOutgoingAndIncomingCombinationsAndRejectsBlockedOnes() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 15f
+        val cue = PointF2(200f, 250f)
+        val ballA = PointF2(500f, 250f)
+        val ballB = PointF2(820f, 95f) // lined up nicely toward top-right corner P2 (985, 15)
+
+        // Outgoing combo when ballA is selected: Cue -> ballA -> ballB -> P2
+        val outgoing = PoolAimGeometry.evaluateCombinationShots(
+            cue = cue,
+            selectedBall = ballA,
+            eligiblePartnerBalls = listOf(ballB),
+            rect = table,
+            ballRadius = ballR,
+            allObstacles = listOf(cue, ballA, ballB)
+        )
+        assertTrue("Should find clean outgoing combination Cue -> A -> B -> P2", outgoing.isNotEmpty())
+        assertEquals(2, outgoing[0].pocketIndex)
+        assertFalse(outgoing[0].isIncoming)
+
+        // Incoming combo when ballB is selected: Cue -> ballA -> ballB -> P2
+        val incoming = PoolAimGeometry.evaluateCombinationShots(
+            cue = cue,
+            selectedBall = ballB,
+            eligiblePartnerBalls = listOf(ballA),
+            rect = table,
+            ballRadius = ballR,
+            allObstacles = listOf(cue, ballA, ballB)
+        )
+        assertTrue("Should find clean incoming combination Cue -> A -> B -> P2", incoming.isNotEmpty())
+        assertEquals(2, incoming[0].pocketIndex)
+        assertTrue(incoming[0].isIncoming)
+
+        // Block leg 2 (A -> secondGhost) with an obstacle -> combination must disappear
+        val midLeg2 = PointF2((ballA.x + outgoing[0].secondGhostBall.x) * 0.5f, (ballA.y + outgoing[0].secondGhostBall.y) * 0.5f)
+        val blocked = PoolAimGeometry.evaluateCombinationShots(
+            cue = cue,
+            selectedBall = ballA,
+            eligiblePartnerBalls = listOf(ballB),
+            rect = table,
+            ballRadius = ballR,
+            allObstacles = listOf(cue, ballA, ballB, midLeg2)
+        )
+        assertTrue("Blocked combination leg must be rejected", blocked.isEmpty())
+
+        // Suit legality: eligibleComboPartners excludes opponent balls and 8-ball
+        val scanned = listOf(
+            DetectedBall(cue, 100f, isCueBall = true, ballType = BallType.CUE, typeConfidence = 0.95f),
+            DetectedBall(ballA, 100f, ballType = BallType.SOLID, typeConfidence = 0.92f),
+            DetectedBall(ballB, 100f, ballType = BallType.SOLID, typeConfidence = 0.90f),
+            DetectedBall(PointF2(600f, 350f), 100f, ballType = BallType.STRIPE, typeConfidence = 0.91f),
+            DetectedBall(PointF2(700f, 350f), 100f, ballType = BallType.EIGHT_BALL, typeConfidence = 0.94f)
+        )
+        val partners = BallSuitClassifier.eligibleComboPartners(scanned, ballA, PlayerSuit.SOLIDS, filterEnabled = true, ballRadius = ballR)
+        assertEquals(listOf(ballB), partners)
+        val eightPartners = BallSuitClassifier.eligibleComboPartners(scanned, PointF2(700f, 350f), PlayerSuit.EIGHT_BALL, filterEnabled = true, ballRadius = ballR)
+        assertTrue("No combination partners allowed on 8-ball", eightPartners.isEmpty())
+    }
 }

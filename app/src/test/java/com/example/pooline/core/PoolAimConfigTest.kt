@@ -18,11 +18,21 @@ class PoolAimConfigTest {
             p2 = PointF2(300f, 150f),
             marker = PointF2(200f, 160f),
             lastTarget = "p1",
-            flags = PoolAimFlags(lines = false, ghost = false, kick = false, animate = false, snap = true),
+            flags = PoolAimFlags(
+                lines = false,
+                ghost = false,
+                kick = false,
+                animate = false,
+                snap = true,
+                suitFilter = false,
+                playableOnly = false,
+                combo = false,
+                solidLines = true
+            ),
             lineThickness = 5,
             overlayOpacity = 0.5f,
-            colorArgb = PoolAimThemes.THEMES[2].rgbInt,
-            ballRadiusRatio = 0.0175f
+            lineOpacity = 0.45f,
+            colorArgb = PoolAimThemes.THEMES[2].rgbInt
         )
         PoolAimConfig.save(input, tmp)
         val out = PoolAimConfig.load(tmp, fallback)
@@ -35,8 +45,9 @@ class PoolAimConfigTest {
         assertEquals(input.flags, out.flags)
         assertEquals(5, out.lineThickness)
         assertEquals(0.5f, out.overlayOpacity, 1e-4f)
+        assertEquals(0.45f, out.lineOpacity, 1e-4f)
         assertEquals(input.colorArgb, out.colorArgb)
-        assertEquals(0.0175f, out.ballRadiusRatio, 1e-4f)
+        assertEquals(input.tableRect.width * PoolAimSettings.DEFAULT_BALL_RADIUS_RATIO, out.ballRadius, 1e-4f)
     }
 
     @Test
@@ -44,22 +55,26 @@ class PoolAimConfigTest {
         val raw = """
             {
               "p1": ["a", 1],
-              "visuals": {"thickness": 9999, "opacity": -4, "ball_radius_ratio": 9.9},
+              "visuals": {"thickness": 9999, "opacity": -4, "line_opacity": 0.01, "ball_radius_ratio": 9.9},
               "color": [999, -1, "x"],
               "table_rect": [0, 0, 1, 1],
               "last_target": "evil",
-              "toggles": {"lines": "yes", "ghost": false}
+              "toggles": {"lines": "yes", "ghost": false, "suit_filter": 123, "playable_only": "nope", "combo": false, "solid_lines": true}
             }
         """.trimIndent()
         val out = PoolAimConfig.sanitize(raw, fallback)
         assertEquals(10, out.lineThickness)
         assertEquals(0.3f, out.overlayOpacity, 1e-4f)
-        assertEquals(PoolAimSettings.MAX_BALL_RADIUS_RATIO, out.ballRadiusRatio, 1e-4f)
+        assertEquals(0.15f, out.lineOpacity, 1e-4f)
         assertEquals(120f, out.tableRect.width, 1e-4f)
         assertEquals(80f, out.tableRect.height, 1e-4f)
         assertEquals(fallback.lastTarget, out.lastTarget)
         assertEquals(fallback.flags.lines, out.flags.lines)
         assertEquals(false, out.flags.ghost)
+        assertEquals(fallback.flags.suitFilter, out.flags.suitFilter)
+        assertEquals(fallback.flags.playableOnly, out.flags.playableOnly)
+        assertEquals(false, out.flags.combo)
+        assertEquals(true, out.flags.solidLines)
         assertEquals(fallback.colorArgb, out.colorArgb)
     }
 
