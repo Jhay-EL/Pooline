@@ -205,6 +205,44 @@ object BallSuitClassifier {
         }
     }
 
+    /**
+     * Returns all partner balls legally eligible to form a 2-ball combination (plant) shot with
+     * [selectedBall] under 8-Ball rules:
+     * - When [suit] is [PlayerSuit.EIGHT_BALL], combinations are illegal (no suit balls remain).
+     * - When [filterEnabled] is true, both [selectedBall] and every returned partner must be
+     *   confident playable balls of the player's own suit (never opponent balls, never the 8-ball).
+     */
+    fun eligibleComboPartners(
+        balls: List<DetectedBall>,
+        selectedBall: PointF2,
+        suit: PlayerSuit,
+        filterEnabled: Boolean,
+        ballRadius: Float
+    ): List<PointF2> {
+        if (balls.size < 2) return emptyList()
+        if (filterEnabled && suit == PlayerSuit.EIGHT_BALL) return emptyList()
+
+        val selfMatch = balls.minByOrNull { PoolAimGeometry.dist(it.center, selectedBall) }
+            ?.takeIf { PoolAimGeometry.dist(it.center, selectedBall) <= ballRadius * 1.45f }
+        if (selfMatch != null) {
+            if (selfMatch.isCueBall || selfMatch.ballType == BallType.CUE || selfMatch.ballType == BallType.EIGHT_BALL) {
+                return emptyList()
+            }
+            if (filterEnabled && !isPlayableTarget(selfMatch, suit, filterEnabled = true, showAllOverride = false)) {
+                return emptyList()
+            }
+        }
+
+        val out = ArrayList<PointF2>(balls.size)
+        for (b in balls) {
+            if (PoolAimGeometry.dist(b.center, selectedBall) <= ballRadius * 1.45f) continue
+            if (b.isCueBall || b.ballType == BallType.CUE || b.ballType == BallType.EIGHT_BALL) continue
+            if (filterEnabled && !isPlayableTarget(b, suit, filterEnabled = true, showAllOverride = false)) continue
+            out.add(b.center)
+        }
+        return out
+    }
+
     private fun classifyObjectBall(m: BallMetrics): Pair<BallType, Float> {
         // Require real colored paint (prevents dark shadows or pure white glare from passing as solid/stripe)
         if (m.totColored < 0.16f) {

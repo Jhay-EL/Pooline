@@ -83,7 +83,7 @@ data class DirectPocketLine(
     val isBlocked: Boolean get() = blockReason != ShotBlockReason.CLEAR
     val isPlayableWithCue: Boolean
         get() = !isBlocked && !cueBlocked &&
-            (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_BANK_CUT_DEG)
+            (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_PLAYABLE_CUT_DEG)
 }
 
 data class EvaluatedBankPocketLine(
@@ -102,6 +102,31 @@ data class EvaluatedBankPocketLine(
     val isPlayableWithCue: Boolean
         get() = !isBlocked && !cueBlocked &&
             (cutAngleDeg == null || cutAngleDeg <= PoolAimGeometry.MAX_BANK_CUT_DEG)
+}
+
+data class CombinationShotInfo(
+    val firstBall: PointF2,
+    val targetBall: PointF2,
+    val pocketIndex: Int, // 0..5
+    val pocketEntry: PointF2,
+    val firstGhostBall: PointF2,
+    val secondGhostBall: PointF2,
+    val firstCutDeg: Float,
+    val secondCutDeg: Float,
+    val totalLength: Float,
+    val isTightSqueeze: Boolean = false,
+    val isIncoming: Boolean = false,
+    val cueDeflectionEnd: PointF2? = null,
+    val scratchRisk: Boolean = false
+) {
+    val difficultyScore: Float
+        get() = firstCutDeg + secondCutDeg * 1.35f + totalLength * 0.02f
+}
+
+enum class BallShotAvailability {
+    DIRECT,
+    COMBO_OR_BANK,
+    NONE
 }
 
 data class KickShotInfo(
@@ -123,6 +148,7 @@ data class GhostShotInfo(
     val isClear: Boolean = true,
     val bankRailHit: PointF2? = null, // non-null when routed via a 1-rail clear bank shot
     val kickRailHit: PointF2? = null, // non-null when cue ball kicks off 1 rail to reach ghost ball
+    val combination: CombinationShotInfo? = null, // non-null when routed via a 2-ball legal combination
     val cueDeflectionEnd: PointF2? = null,
     val scratchRisk: Boolean = false
 )
@@ -141,6 +167,8 @@ object PoolAimGeometry {
     private const val EPS = 1e-3f
     const val MAX_PLAYABLE_CUT_DEG = 78f
     const val MAX_BANK_CUT_DEG = 72f
+    const val MAX_COMBO_FIRST_CUT_DEG = 68f
+    const val MAX_COMBO_SECOND_CUT_DEG = 58f
     private const val SIDE_POCKET_JAW_HALF_RADII = 2.05f
     private const val CORNER_POCKET_JAW_OFFSET_RADII = 2.35f
     private const val BALL_CLEARANCE_FACTOR = 2.00f
@@ -973,6 +1001,155 @@ object PoolAimGeometry {
     }
 
     /**
+     * Evaluates legal 2-ball combination (plant) shots involving [selectedBall] and any ball in
+     * [eligiblePartnerBalls] (caller passes only balls belonging to the active player's suit):
+     * - Outgoing plant: `cue -> firstGhost -> selectedBall -> secondGhost -> partner -> pocket`
+     * - Incoming plant: `cue -> firstGhost -> partner -> secondGhost -> selectedBall -> pocket`
+     *
+     * Strictly verifies playable cuts on both impacts (`<= 68°` first, `<= 58°` second), playable
+     * cushion bounds for both ghost balls, pocket-jaw clearance, and 3-leg obstacle clearance.
+     */
+    fun evaluateCombinationShots(
+        cue: PointF2,
+        selectedBall: PointF2,
+        eligiblePartnerBalls: List<PointF2>,
+        rect: Rect4,
+        ballRadius: Float,
+        allObstacles: List<PointF2>,
+        maxResults: Int = 2
+    ): List<CombinationShotInfo> {
+        if (eligiblePartnerBalls.isEmpty() || dist(cue, selectedBall) <= ballRadius * SELF_BALL_IGNORE_FACTOR) {
+            return emptyList()
+        }
+        val entries = pocketEntryCenters(rect, ballRadius)
+        val playMargin = rect.inset(ballRadius * 0.55f)
+        val clearance = ballRadius * BALL_CLEARANCE_FACTOR
+        val tightClearance = ballRadius * BALL_TIGHT_FACTOR
+        val found = ArrayList<CombinationShotInfo>()
+
+        fun evaluatePair(firstBall: PointF2, targetBall: PointF2, isIncoming: Boolean) {
+            if (dist(cue, firstBall) <= ballRadius * SELF_BALL_IGNORE_FACTOR) return
+            if (dist(firstBall, targetBall) <= ballRadius * 1.75f) return
+
+            // Leg 1 obstacles exclude cue and firstBall (but KEEP targetBall so cue doesn't clip it!)
+            val leg1Obstacles = allObstacles.filter {
+                dist(it, cue) > ballRadius * SELF_BALL_IGNORE_FACTOR &&
+                    dist(it, firstBall) > ballRadius * SELF_BALL_IGNORE_FACTOR
+            }
+            val leg23Obstacles = leg1Obstacles.filter {
+                dist(it, targetBall) > ballRadius * SELF_BALL_IGNORE_FACTOR
+            }
+
+            var bestForPair: CombinationShotInfo? = null
+
+            for (i in entries.indices) {
+                val entry = entries[i]
+                if (dist(targetBall, entry) <= 2f * ballRadius) continue
+
+                val secondGhost = ghostBall(targetBall, entry, ballRadius)
+                if (!playMargin.contains(secondGhost)) continue
+
+                val frozenPlant = dist(firstBall, secondGhost) <= ballRadius * 0.30f
+                val aimPointForFirst = if (frozenPlant) targetBall else secondGhost
+
+                val secondCut = if (frozenPlant) {
+                    cutAngle(firstBall, targetBall, entry)
+                } else {
+                    trueCutAngle(firstBall, targetBall, entry, ballRadius)
+                }
+                if (secondCut > MAX_COMBO_SECOND_CUT_DEG) continue
+
+                val firstGhost = ghostBall(firstBall, aimPointForFirst, ballRadius)
+                if (!playMargin.contains(firstGhost)) continue
+
+                val firstCut = trueCutAngle(cue, firstBall, aimPointForFirst, ballRadius)
+                if (firstCut > MAX_COMBO_FIRST_CUT_DEG) continue
+
+                // Jaw & rail clearance on the final pocketing leg
+                if (findRailBlockPoint(targetBall, entry, i, entries, rect, ballRadius) != null) continue
+
+                // Strict 3-leg obstacle clearance
+                if (findFirstBlockingBallHit(cue, firstGhost, leg1Obstacles, clearance) != null) continue
+                if (!frozenPlant && findFirstBlockingBallHit(firstBall, secondGhost, leg23Obstacles, clearance) != null) continue
+                if (findFirstBlockingBallHit(targetBall, entry, leg23Obstacles, clearance) != null) continue
+
+                val tight = findTightSqueezeBall(cue, firstGhost, leg1Obstacles, clearance, tightClearance) != null ||
+                    (!frozenPlant && findTightSqueezeBall(firstBall, secondGhost, leg23Obstacles, clearance, tightClearance) != null) ||
+                    findTightSqueezeBall(targetBall, entry, leg23Obstacles, clearance, tightClearance) != null
+
+                val totalLen = dist(cue, firstGhost) + (if (frozenPlant) 0f else dist(firstBall, secondGhost)) + dist(targetBall, entry)
+                val (deflectEnd, scratch) = computeCueDeflection(
+                    cue, firstBall, firstGhost, aimPointForFirst, rect, ballRadius
+                )
+                val candidate = CombinationShotInfo(
+                    firstBall = firstBall,
+                    targetBall = targetBall,
+                    pocketIndex = i,
+                    pocketEntry = entry,
+                    firstGhostBall = firstGhost,
+                    secondGhostBall = secondGhost,
+                    firstCutDeg = firstCut,
+                    secondCutDeg = secondCut,
+                    totalLength = totalLen,
+                    isTightSqueeze = tight,
+                    isIncoming = isIncoming,
+                    cueDeflectionEnd = deflectEnd,
+                    scratchRisk = scratch
+                )
+                if (bestForPair == null || candidate.difficultyScore < bestForPair.difficultyScore) {
+                    bestForPair = candidate
+                }
+            }
+            if (bestForPair != null) {
+                found.add(bestForPair)
+            }
+        }
+
+        for (partner in eligiblePartnerBalls) {
+            if (dist(partner, selectedBall) <= ballRadius * SELF_BALL_IGNORE_FACTOR) continue
+            if (dist(partner, cue) <= ballRadius * SELF_BALL_IGNORE_FACTOR) continue
+            // Outgoing plant: Cue -> selectedBall -> partner -> pocket
+            evaluatePair(firstBall = selectedBall, targetBall = partner, isIncoming = false)
+            // Incoming plant: Cue -> partner -> selectedBall -> pocket
+            evaluatePair(firstBall = partner, targetBall = selectedBall, isIncoming = true)
+        }
+
+        found.sortBy { it.difficultyScore }
+        return if (maxResults > 0 && found.size > maxResults) found.subList(0, maxResults) else found
+    }
+
+    /**
+     * Fast per-ball shot availability classifier used during table scan ([BallPickOverlayView])
+     * to distinguish player balls with a direct pocket shot, a combo/bank/kick option, or none.
+     */
+    fun evaluateBallShotAvailability(
+        cue: PointF2,
+        ball: PointF2,
+        eligibleComboPartners: List<PointF2>,
+        rect: Rect4,
+        ballRadius: Float,
+        allObstacles: List<PointF2>,
+        allowCombo: Boolean = true,
+        allowBank: Boolean = true,
+        allowKick: Boolean = true
+    ): BallShotAvailability {
+        if (bestClearPocket(cue, ball, rect, ballRadius, allObstacles) != null) {
+            return BallShotAvailability.DIRECT
+        }
+        if (allowCombo && eligibleComboPartners.isNotEmpty() &&
+            evaluateCombinationShots(cue, ball, eligibleComboPartners, rect, ballRadius, allObstacles, maxResults = 1).isNotEmpty()
+        ) {
+            return BallShotAvailability.COMBO_OR_BANK
+        }
+        if (allowBank && bestClearBankPocket(cue, ball, rect, ballRadius, allObstacles) != null) {
+            return BallShotAvailability.COMBO_OR_BANK
+        }
+        if (allowKick && computeBestKickShot(cue, ball, rect, ballRadius, allObstacles) != null) {
+            return BallShotAvailability.COMBO_OR_BANK
+        }
+        return BallShotAvailability.NONE
+    }
+    /**
      * Automatic 1-rail clear bank fallback: mirrors each pocket entry across the 4 inset rails
      * to find the easiest unobstructed 1-rail bank (`cue -> ghost`, `obj -> railHit`, `railHit -> entry`).
      */
@@ -1181,8 +1358,9 @@ object PoolAimGeometry {
     /**
      * Compute full ghost-ball + cut-angle + difficulty + deflection readout for `cue -> obj`:
      * 1. Finds the easiest obstruction-free direct pocket (`bestClearPocket`), targeting exact entry gates.
-     * 2. If all direct pockets are blocked, falls back to an obstruction-free 1-rail bank (`bestClearBankPocket`).
-     * 3. If the cue ball is snookered from hitting `obj` directly, falls back to a 1-rail kick (`computeBestKickShot`).
+     * 2. If all direct pockets are blocked, checks legal 2-ball combination shots (`evaluateCombinationShots`).
+     * 3. Next, falls back to an obstruction-free 1-rail bank (`bestClearBankPocket`).
+     * 4. If the cue ball is snookered from hitting `obj` directly, falls back to a 1-rail kick (`computeBestKickShot`).
      */
     fun computeGhostShot(
         cue: PointF2,
@@ -1191,7 +1369,9 @@ object PoolAimGeometry {
         ballRadius: Float,
         obstacles: List<PointF2> = emptyList(),
         maxCut: Float = MAX_PLAYABLE_CUT_DEG,
-        allowKickFallback: Boolean = true
+        allowKickFallback: Boolean = true,
+        eligibleComboPartners: List<PointF2> = emptyList(),
+        allowComboFallback: Boolean = false
     ): GhostShotInfo? {
         if (dist(cue, obj) < ballRadius * SELF_BALL_IGNORE_FACTOR) return null
         val entries = pocketEntryCenters(rect, ballRadius)
@@ -1214,12 +1394,44 @@ object PoolAimGeometry {
                 isClear = true,
                 bankRailHit = null,
                 kickRailHit = null,
+                combination = null,
                 cueDeflectionEnd = deflectEnd,
                 scratchRisk = scratch
             )
         }
 
-        // Fallback 1: check unobstructed 1-rail bank shots
+        // Fallback 1: legal 2-ball combination (plant) shot
+        if (allowComboFallback && eligibleComboPartners.isNotEmpty()) {
+            val combo = evaluateCombinationShots(
+                cue = cue,
+                selectedBall = obj,
+                eligiblePartnerBalls = eligibleComboPartners,
+                rect = rect,
+                ballRadius = ballRadius,
+                allObstacles = obstacles,
+                maxResults = 1
+            ).firstOrNull()
+            if (combo != null) {
+                val combinedAngle = (combo.firstCutDeg + combo.secondCutDeg * 0.7f).coerceAtMost(85f)
+                val diff = difficulty(combinedAngle + 10f, combo.totalLength, rect.width)
+                return GhostShotInfo(
+                    pocketIndex = combo.pocketIndex,
+                    pocket = combo.pocketEntry,
+                    ghostBall = combo.firstGhostBall,
+                    cutAngleDeg = combo.firstCutDeg,
+                    totalLength = combo.totalLength,
+                    difficulty = diff,
+                    isClear = true,
+                    bankRailHit = null,
+                    kickRailHit = null,
+                    combination = combo,
+                    cueDeflectionEnd = combo.cueDeflectionEnd,
+                    scratchRisk = combo.scratchRisk
+                )
+            }
+        }
+
+        // Fallback 2: check unobstructed 1-rail bank shots
         val bank = bestClearBankPocket(cue, obj, rect, ballRadius, obstacles)
         if (bank != null) {
             val (idx, railHit, angle) = bank
