@@ -124,7 +124,7 @@ object BallMagnetSnapper {
             PointF2(tableInFrame.right, tableInFrame.bottom)
         )
         val pocketExclR = ballR * 1.35f
-        val inset = ballR * 0.35f
+        val inset = ballR * 0.24f
         val minX = tableInFrame.left + inset
         val maxX = tableInFrame.right - inset
         val minY = tableInFrame.top + inset
@@ -153,7 +153,8 @@ object BallMagnetSnapper {
                 val fx = x0 + x
                 if (fx < minX || fx > maxX) continue
 
-                // Exclude the 6 pocket mouths so dark pocket holes are not detected as 8-balls
+                // Exclude the 6 pocket mouths so dark pocket holes are not detected as 8-balls,
+                // while allowing a bright white cue ball resting right on the pocket lip.
                 var nearPocket = false
                 for (p in pockets) {
                     if (hypot((fx - p.x).toDouble(), (fy - p.y).toDouble()) <= pocketExclR) {
@@ -161,14 +162,19 @@ object BallMagnetSnapper {
                         break
                     }
                 }
-                if (nearPocket) continue
+                if (nearPocket && !BallSuitClassifier.isBrightWhiteCore(frame, fx.toFloat(), fy.toFloat(), ballR, hsv)) {
+                    continue
+                }
 
                 if (!isSolidBallInterior(frame, fx, fy, ballR, felt, hsv)) continue
                 candidates.add(RawCandidate(fx, fy, x, y, v))
             }
         }
 
-        if (candidates.isEmpty()) return emptyList()
+        if (candidates.isEmpty()) {
+            val rescued = findCueBallFallback(frame, tableInFrame, ballR, emptyList(), sx, sy)
+            return if (rescued != null) listOf(rescued) else emptyList()
+        }
         candidates.sortByDescending { it.votes }
 
         val minCenterDist = ballR * 1.70f
@@ -219,12 +225,197 @@ object BallMagnetSnapper {
                 estimatedRadiusPx = a.radiusFrame / sx
             )
         }
-        return BallSuitClassifier.classifyTableBalls(
+        val classified = BallSuitClassifier.classifyTableBalls(
             frame = frame,
             balls = rawBalls,
             screenWidth = screenWidth,
             screenHeight = screenHeight,
             fallbackRadiusFrame = ballR
+        )
+        if (classified.any { it.isCueBall }) {
+            return classified
+        }
+        // Fallback cue-ball rescue pass: finds a filled warm-white cue-ball core even when
+        // frozen to a cushion, resting on a pocket lip, or partially overlapped by the cue stick.
+        val rescuedCue = findCueBallFallback(frame, tableInFrame, ballR, classified, sx, sy)
+            ?: return classified
+        val mergeDist = (ballR / sx) * 1.45f
+        val out = ArrayList<DetectedBall>(classified.size + 1)
+        var replaced = false
+        for (b in classified) {
+            val d = hypot((b.center.x - rescuedCue.center.x).toDouble(), (b.center.y - rescuedCue.center.y).toDouble()).toFloat()
+            if (!replaced && d <= mergeDist) {
+                out.add(rescuedCue)
+                replaced = true
+            } else {
+                out.add(b)
+            }
+        }
+        if (!replaced) out.add(rescuedCue)
+        return out
+    }
+
+    /**
+     * Dedicated filled warm-white disc rescue detector run ONLY when the primary Sobel pass
+     * finds no [BallType.CUE]. Rejects thin 8BP aim lines and hollow aiming circles by requiring
+     * a solid filled warm-white core (`r = 0.56R`) with minimal chromatic pixels in the full disc.
+     */
+    private fun findCueBallFallback(
+        frame: ArgbFrame,
+        tableInFrame: Rect4,
+        ballR: Float,
+        existingBalls: List<DetectedBall>,
+        sx: Float,
+        sy: Float
+    ): DetectedBall? {
+        val inset = ballR * 0.35f
+        val x0 = max(2, (tableInFrame.left + inset).roundToInt())
+        val y0 = max(2, (tableInFrame.top + inset).roundToInt())
+        val x1 = min(frame.width - 3, (tableInFrame.right - inset).roundToInt())
+        val y1 = min(frame.height - 3, (tableInFrame.bottom - inset).roundToInt())
+        if (x1 <= x0 + 6 || y1 <= y0 + 6) return null
+
+        val step = max(2, (ballR * 0.22f).roundToInt())
+        val coreR = (ballR * 0.56f).coerceAtLeast(2.5f)
+        val fullR = (ballR * 0.88f).coerceAtLeast(3.5f)
+        val coreSpan = kotlin.math.ceil(coreR.toDouble()).toInt()
+        val fullSpan = kotlin.math.ceil(fullR.toDouble()).toInt()
+        val hsv = FloatArray(3)
+
+        var bestScore = 0.70f
+        var bestFx = -1f
+        var bestFy = -1f
+
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val p = frame.getPixel(x, y)
+                val pr = (p ushr 16) and 0xFF
+                val pg = (p ushr 8) and 0xFF
+                val pb = p and 0xFF
+                val pSpread = max(pr, max(pg, pb)) - min(pr, min(pg, pb))
+                val pLuma = (299 * pr + 587 * pg + 114 * pb) / 1000
+                if (pLuma >= 158 && pSpread <= 40) {
+                    // Quick 9-point pre-filter before full core evaluation
+                    if (BallSuitClassifier.isBrightWhiteCore(frame, x.toFloat(), y.toFloat(), ballR, hsv)) {
+                        var coreTot = 0
+                        var coreW = 0
+                        var coreC = 0
+                        var fullTot = 0
+                        var fullW = 0
+                        var fullC = 0
+                        var fullD = 0
+
+                        for (dy in -fullSpan..fullSpan) {
+                            val py = y + dy
+                            if (py !in 0 until frame.height) continue
+                            for (dx in -fullSpan..fullSpan) {
+                                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                if (dist > fullR) continue
+                                val px = x + dx
+                                if (px !in 0 until frame.width) continue
+                                val argb = frame.getPixel(px, py)
+                                val r = (argb ushr 16) and 0xFF
+                                val g = (argb ushr 8) and 0xFF
+                                val b = argb and 0xFF
+                                val spread = max(r, max(g, b)) - min(r, min(g, b))
+                                val luma = (299 * r + 587 * g + 114 * b) / 1000
+                                rgbToHsv(argb, hsv)
+                                val isW = (hsv[1] <= 0.25f || spread <= 36) && luma >= 115
+                                val isC = hsv[1] >= 0.28f && spread >= 30 && hsv[2] >= 0.16f
+                                val isD = spread <= 32 && hsv[2] <= 0.34f && luma <= 85
+
+                                fullTot++
+                                if (isW) fullW++ else if (isC) fullC++ else if (isD) fullD++
+                                if (dist <= coreR) {
+                                    coreTot++
+                                    if (isW) coreW++ else if (isC) coreC++
+                                }
+                            }
+                        }
+
+                        if (coreTot >= 8 && fullTot >= 18) {
+                            val cW = coreW.toFloat() / coreTot
+                            val cC = coreC.toFloat() / coreTot
+                            val fW = fullW.toFloat() / fullTot
+                            val fC = fullC.toFloat() / fullTot
+                            val fD = fullD.toFloat() / fullTot
+                            if (cW >= 0.72f && cC <= 0.10f && fW >= 0.56f && fC <= 0.16f && fD <= 0.24f) {
+                                val score = (0.60f * cW + 0.40f * fW - fC * 1.4f - fD * 0.30f).coerceIn(0f, 1f)
+                                if (score > bestScore) {
+                                    bestScore = score
+                                    bestFx = x.toFloat()
+                                    bestFy = y.toFloat()
+                                }
+                            }
+                        }
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+
+        if (bestFx < 0f) return null
+
+        // Refine cue center with 2 iterations of warm-white centroid inside 0.85R
+        // (keeps an attached aiming line or cue tip from pulling the center off the ball)
+        var refX = bestFx
+        var refY = bestFy
+        val refR = (ballR * 0.85f).coerceAtLeast(3f)
+        val refSpan = kotlin.math.ceil(refR.toDouble()).toInt()
+        repeat(2) {
+            var sumX = 0f
+            var sumY = 0f
+            var cnt = 0
+            for (dy in -refSpan..refSpan) {
+                val py = (refY + dy).roundToInt()
+                if (py !in 0 until frame.height) continue
+                for (dx in -refSpan..refSpan) {
+                    if (hypot(dx.toDouble(), dy.toDouble()) > refR) continue
+                    val px = (refX + dx).roundToInt()
+                    if (px !in 0 until frame.width) continue
+                    val argb = frame.getPixel(px, py)
+                    val r = (argb ushr 16) and 0xFF
+                    val g = (argb ushr 8) and 0xFF
+                    val b = argb and 0xFF
+                    val spread = max(r, max(g, b)) - min(r, min(g, b))
+                    val luma = (299 * r + 587 * g + 114 * b) / 1000
+                    rgbToHsv(argb, hsv)
+                    if ((hsv[1] <= 0.25f || spread <= 36) && luma >= 125) {
+                        sumX += px
+                        sumY += py
+                        cnt++
+                    }
+                }
+            }
+            if (cnt >= 8) {
+                refX = sumX / cnt
+                refY = sumY / cnt
+            }
+        }
+
+        // Reject if this center already sits cleanly inside a confident SOLID/STRIPE/EIGHT_BALL
+        val screenPt = PointF2(refX / sx, refY / sy)
+        val existingOverlap = existingBalls.firstOrNull { b ->
+            hypot((b.center.x - screenPt.x).toDouble(), (b.center.y - screenPt.y).toDouble()) < (ballR / sx) * 1.15f
+        }
+        if (existingOverlap != null &&
+            (existingOverlap.ballType == BallType.SOLID || existingOverlap.ballType == BallType.STRIPE || existingOverlap.ballType == BallType.EIGHT_BALL) &&
+            existingOverlap.typeConfidence >= 0.70f
+        ) {
+            return null
+        }
+
+        return DetectedBall(
+            center = screenPt,
+            confidence = ballR * 12f,
+            isCueBall = true,
+            estimatedRadiusPx = ballR / sx,
+            ballType = BallType.CUE,
+            typeConfidence = bestScore,
+            stripeScore = 0f
         )
     }
 

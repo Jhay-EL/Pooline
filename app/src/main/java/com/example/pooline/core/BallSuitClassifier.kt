@@ -62,23 +62,30 @@ data class SuitDetectionResult(
 /**
  * Pure-Kotlin pixel classifier that labels every detected table ball as [BallType.CUE],
  * [BallType.EIGHT_BALL], [BallType.SOLID], [BallType.STRIPE], or [BallType.UNKNOWN].
+ *
+ * Uses spherical-geometry outer-rim white coverage (`0.60R..0.94R`), 16-sector angular white arc
+ * span, opposing rim white caps, and full-disc material buckets so 3D-shaded solid balls with
+ * centered or edge-rotated white number circles separate cleanly from 3D-rotated striped balls.
  */
 object BallSuitClassifier {
 
     const val MIN_CONFIDENT_MATCH = 0.45f
 
     private const val RIM_SECTORS = 16
-    private const val MIN_CUE_SCORE = 0.72f
+    private const val MIN_CUE_SCORE = 0.68f
     private const val MIN_EIGHT_SCORE = 0.60f
     private const val STRIPE_THRESHOLD = 0.60f
     private const val SOLID_THRESHOLD = 0.36f
 
     private data class BallMetrics(
+        val coreWhite: Float,
+        val coreColored: Float,
         val totWhite: Float,
         val rimWhite: Float,
         val rimBrightWhite: Float,
         val totColored: Float,
         val totDark: Float,
+        val whiteRimSectors: Int,
         val maxWhiteArc: Int,
         val hasOppositeRimCaps: Boolean,
         val cueScore: Float,
@@ -86,6 +93,10 @@ object BallSuitClassifier {
         val stripeScore: Float
     )
 
+    /**
+     * Classifies every ball in [balls] using pixels from [frame], enforcing at most ONE
+     * [BallType.CUE] ball and at most ONE [BallType.EIGHT_BALL] per table.
+     */
     fun classifyTableBalls(
         frame: ArgbFrame,
         balls: List<DetectedBall>,
@@ -101,6 +112,9 @@ object BallSuitClassifier {
         val sy = frame.height.toFloat() / screenHeight.toFloat()
         val hsv = FloatArray(3)
 
+        // All balls on a billiard table share the exact same physical radius; using the
+        // table-wide median estimated radius prevents touching or dark-shaded balls from
+        // shrinking their outer-rim sampling annulus onto an interior white number circle.
         val validRadii = balls.mapNotNull { b ->
             val rFrame = b.estimatedRadiusPx * sx
             if (rFrame in 4f..40f) rFrame else null
@@ -118,6 +132,7 @@ object BallSuitClassifier {
             metricsList.add(measureBall(frame, fx, fy, unifiedRad, hsv))
         }
 
+        // 1. Pick at most ONE cue ball (highest cueScore >= MIN_CUE_SCORE)
         var bestCueIdx = -1
         var bestCueScore = MIN_CUE_SCORE
         for (i in metricsList.indices) {
@@ -128,6 +143,7 @@ object BallSuitClassifier {
             }
         }
 
+        // 2. Pick at most ONE 8-ball among remaining balls (highest eightBallScore >= MIN_EIGHT_SCORE)
         var bestEightIdx = -1
         var bestEightScore = MIN_EIGHT_SCORE
         for (i in metricsList.indices) {
@@ -167,6 +183,11 @@ object BallSuitClassifier {
         }
     }
 
+    /**
+     * Returns true iff [ball] should be highlighted as a selectable playable ball for [suit].
+     * Cue balls are never highlighted as playable object targets. When [filterEnabled] is true
+     * and [showAllOverride] is false, strictly hides any ball not confidently matched to [suit].
+     */
     fun isPlayableTarget(
         ball: DetectedBall,
         suit: PlayerSuit,
@@ -185,6 +206,7 @@ object BallSuitClassifier {
     }
 
     private fun classifyObjectBall(m: BallMetrics): Pair<BallType, Float> {
+        // Require real colored paint (prevents dark shadows or pure white glare from passing as solid/stripe)
         if (m.totColored < 0.16f) {
             return BallType.UNKNOWN to 0f
         }
@@ -212,10 +234,14 @@ object BallSuitClassifier {
     ): BallMetrics {
         val rMax = rad * 0.96f
         val rInt = rad * 0.88f
+        val rCore = rad * 0.62f
         val rRimLo = rad * 0.68f
         val rEdgeLo = rad * 0.76f
         val span = ceil(rMax.toDouble()).toInt().coerceAtLeast(3)
 
+        var coreTot = 0
+        var coreW = 0
+        var coreC = 0
         var tot = 0
         var wCnt = 0
         var cCnt = 0
@@ -251,11 +277,19 @@ object BallSuitClassifier {
                 val s = hsv[1]
                 val v = hsv[2]
 
+                // Low-saturation bright/shaded white material (catches lit white & 3D-shaded white stripe caps)
                 val isBrightWhite = (s <= 0.24f || spread <= 34) && luma >= 140
                 val isWhite = (s <= 0.24f || spread <= 34) && luma >= 102
+                // Neutral dark achromatic body (black 8-ball; excludes dark maroon/purple/blue which keep chroma)
                 val isDark = spread <= 32 && v <= 0.34f && luma <= 85
+                // Chromatic ball paint
                 val isColored = s >= 0.26f && spread >= 28 && v >= 0.16f
 
+                if (dist <= rCore) {
+                    coreTot++
+                    if (isWhite) coreW++
+                    else if (isColored) coreC++
+                }
                 if (dist <= rInt) {
                     tot++
                     when {
@@ -286,10 +320,12 @@ object BallSuitClassifier {
             }
         }
 
-        if (tot < 16 || rimTot < 12) {
-            return BallMetrics(0f, 0f, 0f, 0f, 0f, 0, false, 0f, 0f, 0f)
+        if (tot < 16 || rimTot < 12 || coreTot < 6) {
+            return BallMetrics(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0, 0, false, 0f, 0f, 0f)
         }
 
+        val coreWhite = coreW.toFloat() / coreTot.toFloat()
+        val coreColored = coreC.toFloat() / coreTot.toFloat()
         val totWhite = wCnt.toFloat() / tot.toFloat()
         val totColored = cCnt.toFloat() / tot.toFloat()
         val totDark = dCnt.toFloat() / tot.toFloat()
@@ -302,7 +338,10 @@ object BallSuitClassifier {
                     bBW[i].toFloat() / bTot[i] >= 0.32f
                 )
         }
+        val whiteRimSectors = whiteBins.count { it }
 
+        // Opposite extreme-edge white caps (r >= 0.76R): specular glints and edge-rolled solid
+        // number discs stay inside the colored limb, whereas stripe poles touch both opposite edges.
         val edgeWhiteBins = BooleanArray(RIM_SECTORS) { i ->
             edgeTot[i] > 0 && edgeW[i].toFloat() / edgeTot[i] >= 0.42f
         }
@@ -318,6 +357,7 @@ object BallSuitClassifier {
             }
         }
 
+        // Longest contiguous arc of white sectors on the outer rim
         var maxArc = 0
         for (i in 0 until RIM_SECTORS) {
             var run = 0
@@ -327,18 +367,32 @@ object BallSuitClassifier {
             if (run > maxArc) maxArc = run
         }
 
-        val cueScore = if (totWhite >= 0.65f && totColored <= 0.10f && totDark <= 0.16f && rimWhite >= 0.50f) {
-            (0.65f * totWhite + 0.35f * rimWhite - totColored * 1.5f - totDark * 0.5f).coerceIn(0f, 1f)
+        // Cue ball score: bright white core + majority unobstructed white rim sectors.
+        // Tolerates up to ~35% rim occlusion from an overlapping cue stick tip, aim line, or rail shadow
+        // while rejecting every striped ball (which carries substantial chromatic paint).
+        val cueScore = if (
+            coreWhite >= 0.68f &&
+            coreColored <= 0.10f &&
+            totColored <= 0.15f &&
+            totDark <= 0.24f &&
+            whiteRimSectors >= 9
+        ) {
+            val rimCov = whiteRimSectors.toFloat() / RIM_SECTORS.toFloat()
+            (0.50f * coreWhite + 0.30f * rimCov + 0.20f * totWhite - totColored * 1.4f - totDark * 0.30f)
+                .coerceIn(0f, 1f)
         } else {
             0f
         }
 
+        // 8-ball score: substantial neutral black body + near-zero chromatic paint (allows centered white '8' disc)
         val eightBallScore = if (totDark >= 0.40f && totColored <= 0.14f && totWhite <= 0.44f && rimWhite <= 0.24f) {
             (0.55f + 0.45f * ((totDark - 0.40f) / 0.35f).coerceIn(0f, 1f) - totColored * 1.5f).coerceIn(0f, 1f)
         } else {
             0f
         }
 
+        // Continuous stripe score combining rim whiteness, bright-rim whiteness, contiguous white arc,
+        // total white area, and twin opposite rim caps.
         val sRimW = ((rimWhite - 0.17f) / 0.16f).coerceIn(0f, 1f)
         val sRimBW = ((rimBrightWhite - 0.13f) / 0.15f).coerceIn(0f, 1f)
         val sArc = ((maxArc - 2f) / 2.0f).coerceIn(0f, 1f)
@@ -352,17 +406,56 @@ object BallSuitClassifier {
             ).coerceIn(0f, 1f)
 
         return BallMetrics(
+            coreWhite = coreWhite,
+            coreColored = coreColored,
             totWhite = totWhite,
             rimWhite = rimWhite,
             rimBrightWhite = rimBrightWhite,
             totColored = totColored,
             totDark = totDark,
+            whiteRimSectors = whiteRimSectors,
             maxWhiteArc = maxArc,
             hasOppositeRimCaps = hasOpposite,
             cueScore = cueScore,
             eightBallScore = eightBallScore,
             stripeScore = stripeScore
         )
+    }
+
+    /**
+     * Fast 9-point check for a solid bright warm-white ball core (used to exempt pocket-lip cue
+     * balls from dark pocket-hole exclusion without accepting thin white aim lines or hollow rings).
+     */
+    internal fun isBrightWhiteCore(
+        frame: ArgbFrame,
+        cx: Float,
+        cy: Float,
+        ballR: Float,
+        hsv: FloatArray
+    ): Boolean {
+        val r = (ballR * 0.45f).coerceAtLeast(2f)
+        val d = r * 0.707f
+        val oxs = floatArrayOf(0f, r, -r, 0f, 0f, d, -d, d, -d)
+        val oys = floatArrayOf(0f, 0f, 0f, r, -r, d, d, -d, -d)
+        var whitePts = 0
+        var total = 0
+        for (i in oxs.indices) {
+            val px = (cx + oxs[i]).roundToInt()
+            val py = (cy + oys[i]).roundToInt()
+            if (px !in 0 until frame.width || py !in 0 until frame.height) continue
+            total++
+            val argb = frame.getPixel(px, py)
+            val red = (argb ushr 16) and 0xFF
+            val grn = (argb ushr 8) and 0xFF
+            val blu = argb and 0xFF
+            val spread = max(red, max(grn, blu)) - min(red, min(grn, blu))
+            val luma = (299 * red + 587 * grn + 114 * blu) / 1000
+            rgbToHsv(red, grn, blu, hsv)
+            if ((hsv[1] <= 0.25f || spread <= 36) && luma >= 150) {
+                whitePts++
+            }
+        }
+        return total >= 7 && whitePts >= 7
     }
 
     internal fun rgbToHsv(r: Int, g: Int, b: Int, out: FloatArray) {
