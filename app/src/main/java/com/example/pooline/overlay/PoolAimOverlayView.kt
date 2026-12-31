@@ -9,8 +9,11 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.View
+import com.example.pooline.core.BallSuitClassifier
+import com.example.pooline.core.CombinationShotInfo
 import com.example.pooline.core.DetectedBall
 import com.example.pooline.core.GhostShotInfo
+import com.example.pooline.core.PlayerSuit
 import com.example.pooline.core.PointF2
 import com.example.pooline.core.PoolAimGeometry
 import com.example.pooline.core.PoolAimSettings
@@ -48,6 +51,12 @@ class PoolAimOverlayView(context: Context) : View(context) {
         }
 
     var scanStale: Boolean = false
+        set(value) {
+            field = value
+            postInvalidate()
+        }
+
+    var activeSuit: PlayerSuit = PlayerSuit.OPEN
         set(value) {
             field = value
             postInvalidate()
@@ -205,6 +214,30 @@ class PoolAimOverlayView(context: Context) : View(context) {
         color = Color.argb(240, 192, 132, 252)
     }
 
+    private val comboLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.argb(235, 245, 158, 11)
+    }
+
+    private val comboShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        color = Color.argb(46, 245, 158, 11)
+    }
+
+    private val comboGhostPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.7f * density
+        color = Color.argb(230, 251, 191, 36)
+    }
+
+    private val comboDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(240, 251, 191, 36)
+    }
+
     private val deflectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -337,9 +370,12 @@ class PoolAimOverlayView(context: Context) : View(context) {
         }
 
         var bestShot: GhostShotInfo? = null
+        var anyPlayableShot = false
 
-        // 3. Pocket lines, banks, ghost ball, cue deflection & kick fallback
+        // 3. Pocket lines, combinations, banks, ghost ball, cue deflection & kick fallback
         if (flags.lines) {
+            val strictCueFilter = flags.playableOnly && cueBall != null
+
             val directLines = PoolAimGeometry.evaluateDirectPocketLines(
                 ball = s.marker,
                 rect = s.tableRect,
@@ -348,6 +384,32 @@ class PoolAimOverlayView(context: Context) : View(context) {
                 cueBall = cueBall
             )
 
+            val eligibleComboPartners = if (flags.combo && cueBall != null) {
+                BallSuitClassifier.eligibleComboPartners(
+                    balls = activeBalls,
+                    selectedBall = s.marker,
+                    suit = activeSuit,
+                    filterEnabled = flags.suitFilter,
+                    ballRadius = ballR
+                )
+            } else {
+                emptyList()
+            }
+
+            val comboShots = if (flags.combo && cueBall != null && eligibleComboPartners.isNotEmpty()) {
+                PoolAimGeometry.evaluateCombinationShots(
+                    cue = cueBall,
+                    selectedBall = s.marker,
+                    eligiblePartnerBalls = eligibleComboPartners,
+                    rect = s.tableRect,
+                    ballRadius = ballR,
+                    allObstacles = obstacleCenters,
+                    maxResults = if (flags.single) 1 else 2
+                )
+            } else {
+                emptyList()
+            }
+
             if (flags.ghost && cueBall != null) {
                 bestShot = PoolAimGeometry.computeGhostShot(
                     cue = cueBall,
@@ -355,40 +417,56 @@ class PoolAimOverlayView(context: Context) : View(context) {
                     rect = s.tableRect,
                     ballRadius = ballR,
                     obstacles = obstacleCenters,
-                    allowKickFallback = flags.kick
+                    allowKickFallback = flags.kick,
+                    eligibleComboPartners = eligibleComboPartners,
+                    allowComboFallback = flags.combo
                 )
             }
 
             val anyDirectPlayable = directLines.any { it.isPlayableWithCue }
-            val focusedPocketIdx = bestShot?.takeIf { it.bankRailHit == null }?.pocketIndex
+            val focusedPocketIdx = bestShot
+                ?.takeIf { it.bankRailHit == null && it.combination == null }
+                ?.pocketIndex
                 ?: directLines.firstOrNull { it.isPlayableWithCue }?.pocketIndex
+
+            if (anyDirectPlayable || comboShots.isNotEmpty() || bestShot != null) {
+                anyPlayableShot = true
+            }
 
             // 3a. Optional 1-rail bank shot pocket lines
             if (flags.bank) {
-                val banks = PoolAimGeometry.evaluateBankPocketLines(
+                val allBanks = PoolAimGeometry.evaluateBankPocketLines(
                     ball = s.marker,
                     rect = s.tableRect,
                     ballRadius = ballR,
                     obstacles = obstacleCenters,
                     cueBall = cueBall
                 )
+                val banksToDraw = if (strictCueFilter) {
+                    val playableBanks = allBanks
+                        .filter { it.isPlayableWithCue }
+                        .sortedBy { it.cutAngleDeg ?: 90f }
+                    if (playableBanks.isNotEmpty()) anyPlayableShot = true
+                    playableBanks.take(MAX_PLAYABLE_BANKS)
+                } else {
+                    allBanks
+                }
+
                 bankLinePaint.strokeWidth = max(1.1f * density, thickPx * 0.65f)
                 bankLinePaint.pathEffect = bankEffectFor(t)
 
-                for (ev in banks) {
+                for (ev in banksToDraw) {
                     val b = ev.bank
                     val isBestBank = bestShot?.bankRailHit != null &&
                         bestShot.pocketIndex == b.pocketIndex &&
                         PoolAimGeometry.dist(bestShot.bankRailHit, b.railHit) < 2f
 
-                    // In Focus mode (`flags.single`), only show clear banks when no direct pocket is playable (or the active best bank)
-                    if (flags.single && anyDirectPlayable && !isBestBank) continue
+                    if (flags.single && (anyDirectPlayable || comboShots.isNotEmpty()) && !isBestBank) continue
 
                     val blocked = flags.redline && (ev.isBlocked || ev.cueBlocked)
                     if (flags.single && blocked && !isBestBank) continue
 
-                    // Dim banks that require impossible back-cuts when cue ball is known
-                    val impossibleCut = ev.cutAngleDeg != null && ev.cutAngleDeg > PoolAimGeometry.MAX_PLAYABLE_CUT_DEG
+                    val impossibleCut = ev.cutAngleDeg != null && ev.cutAngleDeg > PoolAimGeometry.MAX_BANK_CUT_DEG
                     if (impossibleCut && !isBestBank && flags.single) continue
 
                     bankLinePaint.color = when {
@@ -396,7 +474,7 @@ class PoolAimOverlayView(context: Context) : View(context) {
                         blocked -> Color.argb(72, 255, 76, 76)
                         impossibleCut -> Color.argb(48, 52, 211, 153)
                         ev.isTightSqueeze -> Color.argb(190, 251, 191, 36)
-                        else -> Color.argb(165, 52, 211, 153)
+                        else -> Color.argb(180, 52, 211, 153)
                     }
                     canvas.drawLine(s.marker.x, s.marker.y, b.railHit.x, b.railHit.y, bankLinePaint)
                     canvas.drawLine(b.railHit.x, b.railHit.y, ev.entry.x, ev.entry.y, bankLinePaint)
@@ -409,8 +487,8 @@ class PoolAimOverlayView(context: Context) : View(context) {
                 }
             }
 
-            // 3b. Draw blocked (red) direct lines first so playable lines stand out cleanly on top
-            if (flags.redline && !flags.single) {
+            // 3b. Draw blocked (red) direct lines ONLY when playableOnly is OFF (diagnostic mode)
+            if (flags.redline && !flags.single && !strictCueFilter) {
                 redLinePaint.strokeWidth = max(1.2f * density, thickPx * 0.9f)
                 redTailPaint.strokeWidth = max(1.0f * density, thickPx * 0.65f)
                 for (line in directLines) {
@@ -430,7 +508,6 @@ class PoolAimOverlayView(context: Context) : View(context) {
                             val ringCenter = line.blockingBallCenter ?: bp
                             canvas.drawCircle(ringCenter.x, ringCenter.y, ballR * 0.98f, redMarkerPaint)
                         } else {
-                            // Crisp red "X" at the pocket jaw / rail collision point
                             val xSz = 4.5f * density
                             canvas.drawLine(bp.x - xSz, bp.y - xSz, bp.x + xSz, bp.y + xSz, redMarkerPaint)
                             canvas.drawLine(bp.x - xSz, bp.y + xSz, bp.x + xSz, bp.y - xSz, redMarkerPaint)
@@ -442,29 +519,29 @@ class PoolAimOverlayView(context: Context) : View(context) {
                 }
             }
 
-            // 3c. Draw clear direct lines (with amber tight-squeeze, cut-angle dimming & focus mode)
+            // 3c. Draw clear direct lines
             for (line in directLines) {
+                if (strictCueFilter && !line.isPlayableWithCue) continue
                 if (flags.redline && line.isBlocked) continue
 
-                val isFocused = line.pocketIndex == focusedPocketIdx && bestShot?.bankRailHit == null
+                val isFocused = line.pocketIndex == focusedPocketIdx &&
+                    bestShot?.bankRailHit == null &&
+                    bestShot?.combination == null
                 val impossibleCut = line.cutAngleDeg != null &&
                     line.cutAngleDeg > PoolAimGeometry.MAX_PLAYABLE_CUT_DEG
                 val isSecondary = flags.single && !isFocused
 
-                // Draw pocket acceptance tolerance cone for the active/focused direct shot
                 if (isFocused && !impossibleCut && !line.cueBlocked) {
                     drawPocketAcceptanceCone(canvas, s.marker, line.pocketIndex, s.tableRect, ballR)
                 }
 
                 when {
                     line.cueBlocked && !impossibleCut -> {
-                        // Object path is clear, but cue ball cannot reach the ghost ball
                         linePaint.color = Color.argb(if (isSecondary) 45 else 115, 255, 138, 76)
                         linePaint.strokeWidth = max(1.0f * density, thickPx * 0.78f)
                         canvas.drawLine(s.marker.x, s.marker.y, line.entry.x, line.entry.y, linePaint)
                     }
                     impossibleCut -> {
-                        // Back-cut (> 80°): dim softly so playable pockets immediately pop
                         if (!flags.single) {
                             linePaint.color = rgba(52)
                             linePaint.strokeWidth = max(1.0f * density, thickPx * 0.65f)
@@ -472,7 +549,6 @@ class PoolAimOverlayView(context: Context) : View(context) {
                         }
                     }
                     line.isTightSqueeze -> {
-                        // Clear, but another ball sits within 2.00R..2.28R -> amber caution
                         amberLinePaint.color = Color.argb(if (isSecondary) 75 else 230, 251, 191, 36)
                         amberLinePaint.strokeWidth = if (isFocused) thickPx * 1.05f else thickPx * 0.9f
                         canvas.drawLine(s.marker.x, s.marker.y, line.entry.x, line.entry.y, amberLinePaint)
@@ -498,17 +574,24 @@ class PoolAimOverlayView(context: Context) : View(context) {
                 }
             }
 
+            // 3c-2. Draw legal clear 2-ball combination (plant) shots in warm gold
+            if (comboShots.isNotEmpty() && !(flags.single && anyDirectPlayable)) {
+                for (combo in comboShots) {
+                    val isPrimaryCombo = bestShot?.combination == combo
+                    drawCombinationShot(canvas, combo, ballR, thickPx, t, isPrimaryCombo)
+                }
+            }
+
             // 3d. Ghost-Ball Contact Ring, Cue Aiming Ray, Kick Ray & 90° Cue Deflection
             if (flags.ghost && cueBall != null && bestShot != null) {
-                drawGhostShotOverlay(canvas, cueBall, s.marker, bestShot, ballR, thickPx, p)
+                val activeObj = bestShot.combination?.firstBall ?: s.marker
+                drawGhostShotOverlay(canvas, cueBall, activeObj, bestShot, ballR, thickPx, p)
             } else if (cueBall != null) {
-                // Subtle ring on the detected cue ball so the user knows Pooline sees it
                 ringPaint.color = Color.argb(125, 56, 189, 248)
                 ringPaint.strokeWidth = 1.3f * density
                 canvas.drawCircle(cueBall.x, cueBall.y, ballR * 1.05f, ringPaint)
             }
 
-            // Exact ball-sized hollow alignment ring around marker so the ball fits snugly inside
             ringPaint.color = rgba(245)
             ringPaint.strokeWidth = 1.6f * density
             canvas.drawCircle(s.marker.x, s.marker.y, ballR, ringPaint)
@@ -522,7 +605,7 @@ class PoolAimOverlayView(context: Context) : View(context) {
 
         // 4. Actionable HUD pill
         if (flags.hud) {
-            drawHud(canvas, bestShot)
+            drawHud(canvas, bestShot, cueBall != null, anyPlayableShot)
         }
 
         // 5. Toasts
@@ -633,21 +716,101 @@ class PoolAimOverlayView(context: Context) : View(context) {
         canvas.drawLine(a.x, a.y, b.x, b.y, flowPaint)
     }
 
-    private fun drawHud(canvas: Canvas, bestShot: GhostShotInfo?) {
+    private fun drawCombinationShot(
+        canvas: Canvas,
+        combo: CombinationShotInfo,
+        ballR: Float,
+        thickPx: Float,
+        t: Float,
+        isPrimary: Boolean
+    ) {
+        val alpha = if (isPrimary) 240 else 185
+        comboLinePaint.color = Color.argb(alpha, 245, 158, 11)
+        comboLinePaint.strokeWidth = if (isPrimary) thickPx * 1.02f else max(1.2f * density, thickPx * 0.85f)
+        comboShadowPaint.strokeWidth = max(2f * density, pocketRadius * 0.65f)
+        comboGhostPaint.color = Color.argb(alpha, 251, 191, 36)
+
+        if (PoolAimGeometry.dist(combo.firstBall, combo.secondGhostBall) > ballR * 0.30f) {
+            if (isPrimary) {
+                canvas.drawLine(
+                    combo.firstBall.x, combo.firstBall.y,
+                    combo.secondGhostBall.x, combo.secondGhostBall.y,
+                    comboShadowPaint
+                )
+            }
+            canvas.drawLine(
+                combo.firstBall.x, combo.firstBall.y,
+                combo.secondGhostBall.x, combo.secondGhostBall.y,
+                comboLinePaint
+            )
+            canvas.drawCircle(combo.secondGhostBall.x, combo.secondGhostBall.y, ballR * 0.92f, comboGhostPaint)
+            canvas.drawCircle(combo.secondGhostBall.x, combo.secondGhostBall.y, 2.0f * density, comboDotPaint)
+        }
+
+        if (isPrimary) {
+            canvas.drawLine(
+                combo.targetBall.x, combo.targetBall.y,
+                combo.pocketEntry.x, combo.pocketEntry.y,
+                comboShadowPaint
+            )
+        }
+        canvas.drawLine(
+            combo.targetBall.x, combo.targetBall.y,
+            combo.pocketEntry.x, combo.pocketEntry.y,
+            comboLinePaint
+        )
+        drawFlow(canvas, combo.targetBall, combo.pocketEntry, t, speed = 48f * density)
+
+        val partner = if (combo.isIncoming) combo.firstBall else combo.targetBall
+        canvas.drawCircle(partner.x, partner.y, ballR * 1.08f, comboGhostPaint)
+    }
+
+    private fun drawHud(
+        canvas: Canvas,
+        bestShot: GhostShotInfo?,
+        hasCueBall: Boolean,
+        anyPlayableShot: Boolean
+    ) {
         val isWarning = bestShot?.scratchRisk == true
+        val suitPrefix = if (settings.flags.suitFilter && !scanStale && scannedBalls.isNotEmpty()) {
+            when (activeSuit) {
+                PlayerSuit.SOLIDS -> "● Solids  ·  "
+                PlayerSuit.STRIPES -> "◐ Stripes  ·  "
+                PlayerSuit.EIGHT_BALL -> "🎱 8-Ball  ·  "
+                PlayerSuit.OPEN -> ""
+            }
+        } else {
+            ""
+        }
         val text = when {
             !locked -> "🔓 Unlocked  ·  Drag grips, nudge, or Auto-Align"
             bestShot != null -> {
                 val deg = bestShot.cutAngleDeg.roundToInt()
+                val combo = bestShot.combination
                 when {
-                    bestShot.scratchRisk -> "⚠️ Scratch Risk  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
-                    bestShot.kickRailHit != null -> "⚡ 1-Rail Kick  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
-                    bestShot.bankRailHit != null -> "↗ Bank Shot  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
-                    else -> "🎯 Cut ${deg}°  ·  ${bestShot.difficulty}  ·  Ghost Ready"
+                    bestShot.scratchRisk -> "${suitPrefix}⚠️ Scratch Risk  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
+                    combo != null -> {
+                        val c1 = combo.firstCutDeg.roundToInt()
+                        val c2 = combo.secondCutDeg.roundToInt()
+                        "${suitPrefix}🔗 Combo ${c1}°→${c2}°  ·  ${bestShot.difficulty}"
+                    }
+                    bestShot.kickRailHit != null -> "${suitPrefix}⚡ 1-Rail Kick  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
+                    bestShot.bankRailHit != null -> "${suitPrefix}↗ Bank Shot  ·  Cut ${deg}°  ·  ${bestShot.difficulty}"
+                    else -> "${suitPrefix}🎯 Cut ${deg}°  ·  ${bestShot.difficulty}  ·  Ghost Ready"
                 }
             }
             scanStale -> "🔒 Locked  ·  Manual position  ·  Tap 🎯 to rescan"
-            scannedBalls.isNotEmpty() -> "🔒 Locked  ·  ${scannedBalls.size} balls scanned  ·  Tap 🎯 to switch"
+            scannedBalls.isNotEmpty() && settings.flags.playableOnly && hasCueBall && !anyPlayableShot ->
+                "${suitPrefix}No clear shot  ·  Tap 🎯 to switch ball"
+            scannedBalls.isNotEmpty() && !hasCueBall ->
+                "${suitPrefix}No cue ball found  ·  Showing open pockets"
+            scannedBalls.isNotEmpty() -> {
+                if (suitPrefix.isNotEmpty()) {
+                    "${suitPrefix}Tap 🎯 to switch"
+                } else {
+                    "🔒 Locked  ·  ${scannedBalls.size} balls scanned  ·  Tap 🎯 to switch"
+                }
+            }
             else -> "🔒 Locked  ·  Pocket Lines  ·  Tap 🎯 on any ball"
         }
         val padH = 14f * density
@@ -703,5 +866,9 @@ class PoolAimOverlayView(context: Context) : View(context) {
         }
         val baseline = tempRect.centerY() - (paint.ascent() + paint.descent()) * 0.5f
         canvas.drawText(text, tempRect.centerX(), baseline, paint)
+    }
+
+    companion object {
+        private const val MAX_PLAYABLE_BANKS = 3
     }
 }
