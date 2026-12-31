@@ -37,18 +37,14 @@ data class PoolAimSettings(
     val flags: PoolAimFlags = PoolAimFlags(),
     val lineThickness: Int = 3,
     val overlayOpacity: Float = 0.95f,
-    val colorArgb: Int = PoolAimThemes.THEMES[2].rgbInt, // Cyber Cyan: high-contrast & ignored by white cue tracker
-    val ballRadiusRatio: Float = DEFAULT_BALL_RADIUS_RATIO
+    val colorArgb: Int = PoolAimThemes.THEMES[2].rgbInt // Cyber Cyan: high-contrast & ignored by white cue tracker
 ) {
-    /** Unified single source of truth for ball radius across geometry, vision, and overlay rendering. */
+    /** Unified fixed source of truth for ball radius across geometry, vision, and overlay rendering. */
     val ballRadius: Float
-        get() = (tableRect.width * ballRadiusRatio.coerceIn(MIN_BALL_RADIUS_RATIO, MAX_BALL_RADIUS_RATIO))
-            .coerceAtLeast(4f)
+        get() = (tableRect.width * DEFAULT_BALL_RADIUS_RATIO).coerceAtLeast(4f)
 
     companion object {
         const val DEFAULT_BALL_RADIUS_RATIO = 0.0155f
-        const val MIN_BALL_RADIUS_RATIO = 0.0105f
-        const val MAX_BALL_RADIUS_RATIO = 0.0230f
 
         fun defaultForScreen(screenWidth: Int, screenHeight: Int): PoolAimSettings {
             val w = screenWidth.coerceAtLeast(320).toFloat()
@@ -143,8 +139,7 @@ object PoolAimConfig {
             appendLine("  },")
             appendLine("  \"visuals\": {")
             appendLine("    \"thickness\": ${s.lineThickness.coerceIn(1, 10)},")
-            appendLine("    \"opacity\": ${s.overlayOpacity.coerceIn(0.3f, 1.0f)},")
-            appendLine("    \"ball_radius_ratio\": ${s.ballRadiusRatio.coerceIn(PoolAimSettings.MIN_BALL_RADIUS_RATIO, PoolAimSettings.MAX_BALL_RADIUS_RATIO)}")
+            appendLine("    \"opacity\": ${s.overlayOpacity.coerceIn(0.3f, 1.0f)}")
             appendLine("  },")
             appendLine("  \"color\": [$r, $g, $b, $a]")
             append("}")
@@ -192,11 +187,6 @@ object PoolAimConfig {
         val visualsMap = root["visuals"] as? Map<*, *>
         val thickness = parseNum(visualsMap?.get("thickness"), 1f, 10f)?.toInt() ?: fallback.lineThickness
         val opacity = parseNum(visualsMap?.get("opacity"), 0.3f, 1.0f) ?: fallback.overlayOpacity
-        val ballRadiusRatio = parseNum(
-            visualsMap?.get("ball_radius_ratio"),
-            PoolAimSettings.MIN_BALL_RADIUS_RATIO,
-            PoolAimSettings.MAX_BALL_RADIUS_RATIO
-        ) ?: fallback.ballRadiusRatio
         val colorArgb = parseColor(root["color"]) ?: fallback.colorArgb
 
         return PoolAimSettings(
@@ -208,8 +198,7 @@ object PoolAimConfig {
             flags = flags,
             lineThickness = thickness,
             overlayOpacity = opacity,
-            colorArgb = colorArgb,
-            ballRadiusRatio = ballRadiusRatio
+            colorArgb = colorArgb
         )
     }
 
