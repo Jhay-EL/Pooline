@@ -100,7 +100,15 @@ class BallMagnetSnapperTest {
 
         val cueBalls = detected.filter { it.isCueBall }
         assertEquals("Should classify exactly 1 cue ball", 1, cueBalls.size)
+        assertEquals(BallType.CUE, cueBalls[0].ballType)
         assertTrue(hypot((cueBalls[0].center.x - 400f).toDouble(), (cueBalls[0].center.y - 340f).toDouble()) < 4.5)
+
+        val eightBalls = detected.filter { it.ballType == BallType.EIGHT_BALL }
+        assertEquals("Should classify exactly 1 black 8-ball", 1, eightBalls.size)
+        assertTrue(hypot((eightBalls[0].center.x - 820f).toDouble(), (eightBalls[0].center.y - 380f).toDouble()) < 4.5)
+
+        val solids = detected.filter { it.ballType == BallType.SOLID }
+        assertEquals("Should classify the 2 colored solid balls", 2, solids.size)
     }
 
     @Test
@@ -163,6 +171,56 @@ class BallMagnetSnapperTest {
         assertTrue("top=${detected.top}", abs(detected.top - 180f) < 6f)
         assertTrue("right=${detected.right}", abs(detected.right - 1080f) < 6f)
         assertTrue("bottom=${detected.bottom}", abs(detected.bottom - 620f) < 6f)
+    }
+
+    @Test
+    fun detectsCueBallWithAimLineCueStickAndOnPocketLip() {
+        val w = 640
+        val h = 320
+        val feltBlue = argb(35, 135, 175)
+        val pixels = IntArray(w * h) { feltBlue }
+        val table = Rect4(100f, 60f, 540f, 280f) // ballR ~ 6.82px
+
+        // Place white cue ball right near top-middle pocket lip (320, 60) at (326, 67) (~1.35R from pocket)
+        drawDisc(pixels, w, h, 326, 67, 7, argb(246, 243, 232))
+        // Draw dark-bordered white aiming line exiting downward-left from cue ball
+        for (step in 4..45) {
+            val lx = 326 - step
+            val ly = 67 + step
+            if (lx in 1 until w - 1 && ly in 1 until h - 1) {
+                pixels[ly * w + lx] = argb(245, 245, 245)
+                pixels[ly * w + lx - 1] = argb(20, 20, 20)
+                pixels[ly * w + lx + 1] = argb(20, 20, 20)
+            }
+        }
+        // Draw cue stick tip touching top-right edge of cue ball
+        for (step in 5..18) {
+            val sx = 326 + step
+            val sy = 67 - (step / 3)
+            if (sx in 0 until w && sy in 0 until h) {
+                pixels[sy * w + sx] = argb(145, 55, 25)
+            }
+        }
+        // Also draw a hollow white 8BP aiming circle on empty felt (must NOT fool cue fallback)
+        for (dy in -8..8) {
+            for (dx in -8..8) {
+                val d = hypot(dx.toDouble(), dy.toDouble())
+                if (d in 6.0..7.5) {
+                    pixels[(190 + dy) * w + (220 + dx)] = argb(245, 245, 245)
+                }
+            }
+        }
+        // One solid red object ball
+        drawDisc(pixels, w, h, 420, 180, 7, argb(220, 35, 35))
+
+        val frame = ArgbFrame(w, h, pixels)
+        val detected = BallMagnetSnapper.scanTableBalls(frame, table, 1280, 640)
+        val cueBalls = detected.filter { it.isCueBall }
+        assertEquals("Cue ball on pocket lip with cue stick & aim line must be detected", 1, cueBalls.size)
+        assertTrue(
+            "Cue ball should be near screen (652, 134), got ${cueBalls[0].center}",
+            hypot((cueBalls[0].center.x - 652f).toDouble(), (cueBalls[0].center.y - 134f).toDouble()) < 6.0
+        )
     }
 
     private fun argb(r: Int, g: Int, b: Int): Int =
