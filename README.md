@@ -37,7 +37,7 @@ Key design principles:
 - **1-Shot Shizuku Ball Scanner & Magnet Snapper**:
   - Scans the calibrated table once via `/system/bin/screencap` over Shizuku `SharedMemory` IPC.
   - Highlights every detected ball (distinguishing the cue ball) and snaps dead-center onto whichever ball you tap, with a `0.45×` hold-and-slide micro-nudge mode for pixel-level manual adjustments.
-- **Interactive Table Calibration**: Unlock the table to drag the whole boundary or fine-tune any of the 8 grips (4 corners + 4 edge midpoints) to match your screen's cushion noses.
+- **Automatic Official-Spec Cushion Alignment**: Automatically locks onto 8 Ball Pool's exact `2.00:1` inner cushion noses and `0.01575×` ball radius on every 1-shot Shizuku scan (with no manual table unlocking or grip dragging required).
 - **Customizable Floating Dock & Drawer**:
   - Three draggable circular dock buttons: **Menu (`☰`)**, **Tap/Scan Ball (`🎯`)**, and **Hide/Show (`👁`)**.
   - 7 high-contrast color themes (*Classic White*, *Neon Green*, *Cyber Cyan*, *Hot Pink*, *Solar Amber*, *Crimson*, *Violet*), plus line thickness and opacity sliders.
@@ -59,10 +59,10 @@ Open **Pooline** and configure permissions on the main dashboard:
 
 > **Shizuku Setup (optional for auto-scan):** Install and start [Shizuku](https://shizuku.rikka.app/) via Wireless Debugging (ADB) or root, then tap **Grant** next to *Shizuku (1-Shot Ball Scan)* in Pooline. Without Shizuku, Pooline still works in manual tap + micro-nudge mode.
 
-### 2. Launch & Calibrate
-1. Configure your startup switches in the **Overlay Options** card (1-Shot Shizuku scan, animated light pulses, or reset cushion alignment).
+### 2. Launch & Auto-Align
+1. Configure your startup switches in the **Overlay Options** card (1-Shot Shizuku scan, animated light pulses, or reset to official `2.00:1` defaults).
 2. Tap **Launch Pooline Overlay** — Pooline starts its foreground service and automatically opens 8 Ball Pool if installed.
-3. On your first game, open **`☰` → Unlock Table**, align the green table rectangle with the inner blue cushion noses using the 8 white grips, then tap **`🔒 Lock Table`** and **Save**.
+3. On your first `🎯` tap (or via **`☰` → ✨ Align Table**), Pooline automatically detects the table's exact inner cushion noses and locks the `2.00:1` playing bounds for bank shots and pocket lines.
 
 ### 3. Aim During Play
 - **Tap `🎯`**: Runs a single Shizuku snapshot scan, highlights all balls on the table, and lets you tap any ball to lock the pocket lines dead-center onto it. Hold and slide for `0.45×` fine micro-nudging.
@@ -152,7 +152,6 @@ Pooline/
         │   │   ├── overlay/
         │   │   │   ├── PoolAimOverlayView.kt      # Touch-passthrough Canvas renderer for lines, banks, HUD, toasts
         │   │   │   ├── BallPickOverlayView.kt     # Interactive scanned-ball selector & 0.45x micro-nudge view
-        │   │   │   ├── TableEditOverlayView.kt    # 8-grip table calibration overlay
         │   │   │   ├── PoolAimPanelView.kt        # Glassmorphic settings drawer
         │   │   │   ├── BallHandleView.kt          # Compact draggable marker window
         │   │   │   └── FloatingMenuButtonView.kt  # Draggable circular dock button (☰ / 🎯 / 👁)
@@ -198,7 +197,7 @@ Pooline separates pure deterministic math and vision algorithms (`core/`) from A
 
 ### 4. Touch-Passthrough Window Architecture (`PoolOverlayService.kt`)
 - The full-screen `PoolAimOverlayView` uses `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_NO_LIMITS` so gameplay gestures always reach 8 Ball Pool unobstructed.
-- Interactive elements (`BallHandleView`, `FloatingMenuButtonView`, `PoolAimPanelView`, `TableEditOverlayView`, `BallPickOverlayView`) are mounted as compact or modal `TYPE_APPLICATION_OVERLAY` windows only when needed.
+- Interactive elements (`BallHandleView`, `FloatingMenuButtonView`, `PoolAimPanelView`, `BallPickOverlayView`) are mounted as compact or modal `TYPE_APPLICATION_OVERLAY` windows only when needed.
 - A lightweight watchdog checks `UsageStatsManager` to toggle overlay visibility automatically when switching away from or returning to 8 Ball Pool.
 
 ---

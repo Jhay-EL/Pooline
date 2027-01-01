@@ -332,7 +332,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:checked="false"
-                    android:text="Reset cushion alignment to defaults"
+                    android:text="Reset table alignment to official 2.00:1 defaults"
                     android:textColor="#CBD5E1"
                     android:textSize="13sp" />
             </LinearLayout>

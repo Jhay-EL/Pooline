@@ -48,7 +48,6 @@ import com.example.pooline.overlay.BallPickOverlayView
 import com.example.pooline.overlay.FloatingMenuButtonView
 import com.example.pooline.overlay.PoolAimOverlayView
 import com.example.pooline.overlay.PoolAimPanelView
-import com.example.pooline.overlay.TableEditOverlayView
 import com.example.pooline.shizuku.ShizukuSnapshotClient
 import java.io.File
 import java.util.concurrent.CopyOnWriteArraySet
@@ -90,7 +89,6 @@ class PoolOverlayService : Service() {
     private var handleSizePx = 88
 
     private lateinit var settings: PoolAimSettings
-    private var locked = true
 
     private var overlayView: PoolAimOverlayView? = null
     private var markerHandle: BallHandleView? = null
@@ -105,7 +103,6 @@ class PoolOverlayService : Service() {
     private var userHidden = false
 
     private var panelView: PoolAimPanelView? = null
-    private var tableEditView: TableEditOverlayView? = null
     private var ballPickView: BallPickOverlayView? = null
 
     // Foreground game detector (auto-hides overlay when 8 Ball Pool is not in foreground)
@@ -178,7 +175,8 @@ class PoolOverlayService : Service() {
         val defaults = defaultLandscapeSettings()
         val resetConfig = intent?.getBooleanExtra(EXTRA_RESET_CONFIG, false) ?: false
         val loaded = PoolAimConfig.load(configFile, defaults)
-        settings = if (resetConfig) {
+        val needOfficialReset = resetConfig || !PoolAimSettings.isValidTableAspect(loaded.tableRect)
+        settings = if (needOfficialReset) {
             loaded.copy(
                 tableRect = defaults.tableRect,
                 p1 = defaults.p1,
@@ -344,7 +342,6 @@ class PoolOverlayService : Service() {
         if (!visible) {
             closePanel()
             closeBallPicker()
-            closeTableEditor()
         }
     }
 
@@ -358,7 +355,6 @@ class PoolOverlayService : Service() {
         if (userHidden) {
             closePanel()
             closeBallPicker()
-            closeTableEditor()
         } else {
             overlayView?.showToast("Overlay shown")
         }
@@ -387,7 +383,6 @@ class PoolOverlayService : Service() {
             menuButton?.visibility = View.INVISIBLE
             pickButton?.visibility = View.INVISIBLE
             hideButton?.visibility = View.INVISIBLE
-            tableEditView?.visibility = View.INVISIBLE
         } else {
             val dockVis = if (overlayVisibleForGame) View.VISIBLE else View.GONE
             val linesVis = if (overlayVisibleForGame && !userHidden) View.VISIBLE else View.GONE
@@ -396,7 +391,6 @@ class PoolOverlayService : Service() {
             menuButton?.visibility = dockVis
             pickButton?.visibility = dockVis
             hideButton?.visibility = dockVis
-            tableEditView?.visibility = View.VISIBLE
         }
     }
 
@@ -420,22 +414,23 @@ class PoolOverlayService : Service() {
         return loc[0] to loc[1]
     }
 
-    private fun tableRectInFrame(frame: ArgbFrame): Rect4? {
+    private fun tableRectInFrame(frame: ArgbFrame, screenRect: Rect4 = settings.tableRect): Rect4? {
         val screenLandscape = screenWidth >= screenHeight
         val frameLandscape = frame.width >= frame.height
         if (screenLandscape != frameLandscape) return null
         val sx = frame.width.toFloat() / screenWidth.toFloat()
         val sy = frame.height.toFloat() / screenHeight.toFloat()
         return Rect4(
-            left = (settings.tableRect.left * sx).coerceIn(0f, (frame.width - 1).toFloat()),
-            top = (settings.tableRect.top * sy).coerceIn(0f, (frame.height - 1).toFloat()),
-            right = (settings.tableRect.right * sx).coerceIn(0f, (frame.width - 1).toFloat()),
-            bottom = (settings.tableRect.bottom * sy).coerceIn(0f, (frame.height - 1).toFloat())
+            left = (screenRect.left * sx).coerceIn(0f, (frame.width - 1).toFloat()),
+            top = (screenRect.top * sy).coerceIn(0f, (frame.height - 1).toFloat()),
+            right = (screenRect.right * sx).coerceIn(0f, (frame.width - 1).toFloat()),
+            bottom = (screenRect.bottom * sy).coerceIn(0f, (frame.height - 1).toFloat())
         )
     }
 
     /**
-     * Takes ONE clean snapshot via Shizuku ONLY when 🎯 is tapped, scans all balls on the table
+     * Takes ONE clean snapshot via Shizuku ONLY when 🎯 is tapped, automatically locks onto the
+     * official inner cushion-nose table bounds on that same frame, scans all balls on the table
      * once (plus detects the active player's suit from the top HUD), and restores the overlay immediately.
      * Zero continuous capture.
      */
@@ -469,19 +464,31 @@ class PoolOverlayService : Service() {
                     onComplete(null, emptyList(), defaultSuit, defaultSuit, err ?: "1-shot scan failed — manual tap mode")
                     return@captureOnce
                 }
-                val tableInFrame = tableRectInFrame(frame)
                 val sw = screenWidth
                 val sh = screenHeight
+                val currentScreenRect = settings.tableRect
                 val wantSuitFilter = settings.flags.suitFilter
                 val prevAuto = lastAutoSuitResult
                 val prevCount = lastRackBallCount
                 val curOverride = manualSuitOverride
-                if (tableInFrame == null) {
-                    scanInProgress = false
-                    onComplete(frame, emptyList(), defaultSuit, defaultSuit, null)
-                    return@captureOnce
-                }
                 scanExecutor.execute {
+                    // Auto-calibrate cushion noses directly on this clean 1-shot frame so table
+                    // and bank-shot lines stay locked to the exact official 2.00:1 playing surface.
+                    val autoAlignedScreenRect = BallMagnetSnapper.detectTableRect(
+                        frame = frame,
+                        screenWidth = sw,
+                        screenHeight = sh,
+                        hintScreenRect = currentScreenRect
+                    )?.let { clampRectToScreen(it) }?.takeIf { PoolAimSettings.isValidTableAspect(it) }
+                    val effectiveScreenRect = autoAlignedScreenRect ?: currentScreenRect
+                    val tableInFrame = tableRectInFrame(frame, effectiveScreenRect)
+                    if (tableInFrame == null) {
+                        mainHandler.post {
+                            scanInProgress = false
+                            onComplete(frame, emptyList(), defaultSuit, defaultSuit, null)
+                        }
+                        return@execute
+                    }
                     val balls = BallMagnetSnapper.scanTableBalls(
                         frame = frame,
                         tableInFrame = tableInFrame,
@@ -513,6 +520,14 @@ class PoolOverlayService : Service() {
                     }
                     mainHandler.post {
                         scanInProgress = false
+                        if (autoAlignedScreenRect != null && autoAlignedScreenRect != settings.tableRect) {
+                            settings = settings.copy(
+                                tableRect = autoAlignedScreenRect,
+                                marker = PoolAimGeometry.clampToRect(settings.marker, autoAlignedScreenRect)
+                            )
+                            syncAllViews()
+                            scheduleAutoSave()
+                        }
                         onComplete(frame, balls, autoSuit, resolvedSuit, null)
                     }
                 }
@@ -521,9 +536,17 @@ class PoolOverlayService : Service() {
     }
 
     private fun autoAlignTableViaShizuku() {
+        closePanel()
         val status = shizukuClient.getStatus()
         if (status != ShizukuSnapshotClient.Status.READY) {
-            overlayView?.showToast("Start & grant Shizuku in Pooline to use Auto-Align")
+            val defaults = defaultLandscapeSettings()
+            settings = settings.copy(
+                tableRect = defaults.tableRect,
+                marker = PoolAimGeometry.clampToRect(settings.marker, defaults.tableRect)
+            )
+            syncAllViews()
+            saveConfig(silent = true)
+            overlayView?.showToast("Table set to official 2.00:1 defaults ✔")
             return
         }
         if (scanInProgress) return
@@ -545,17 +568,18 @@ class PoolOverlayService : Service() {
                     val detected = BallMagnetSnapper.detectTableRect(frame, sw, sh, hint)
                     mainHandler.post {
                         scanInProgress = false
-                        if (detected != null) {
-                            val clamped = clampRectToScreen(detected)
+                        val aligned = detected?.let { clampRectToScreen(it) }
+                            ?.takeIf { PoolAimSettings.isValidTableAspect(it) }
+                        if (aligned != null) {
                             settings = settings.copy(
-                                tableRect = clamped,
-                                marker = PoolAimGeometry.clampToRect(settings.marker, clamped)
+                                tableRect = aligned,
+                                marker = PoolAimGeometry.clampToRect(settings.marker, aligned)
                             )
-                            tableEditView?.updateRect(clamped)
                             syncAllViews()
-                            overlayView?.showToast("✨ Table auto-aligned to cushions ✔")
+                            saveConfig(silent = true)
+                            overlayView?.showToast("✨ Table aligned to official cushions ✔")
                         } else {
-                            overlayView?.showToast("Felt bounds unclear — adjust grips manually")
+                            overlayView?.showToast("Open an active 8 Ball Pool match to auto-align")
                         }
                     }
                 }
@@ -645,7 +669,6 @@ class PoolOverlayService : Service() {
             this.settings = this@PoolOverlayService.settings
             this.scannedBalls = this@PoolOverlayService.lastScannedBalls
             this.activeSuit = this@PoolOverlayService.effectiveActiveSuit()
-            this.locked = this@PoolOverlayService.locked
         }
         val canvasParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -959,7 +982,6 @@ class PoolOverlayService : Service() {
         val view = PoolAimPanelView(
             context = this,
             initialSettings = settings,
-            initialLocked = locked,
             onFlagsChanged = { newFlags -> onFlagsChanged(newFlags) },
             onThicknessChanged = { t ->
                 settings = settings.copy(lineThickness = t.coerceIn(1, 10))
@@ -978,7 +1000,7 @@ class PoolOverlayService : Service() {
             },
             onThemeSelected = { theme -> applyTheme(theme) },
             onPickBall = { openBallPicker() },
-            onToggleLock = { toggleLock() },
+            onAutoAlign = { autoAlignTableViaShizuku() },
             onReset = { resetLayout() },
             onSave = { saveConfig() },
             onLoad = { loadConfig() },
@@ -1015,7 +1037,7 @@ class PoolOverlayService : Service() {
         if (adjusted.snap && shizukuClient.getStatus() != ShizukuSnapshotClient.Status.READY) {
             adjusted = adjusted.copy(snap = false)
             overlayView?.showToast("Start & authorize Shizuku in Pooline for 1-shot ball scan")
-            panelView?.syncFromSettings(settings.copy(flags = adjusted), locked)
+            panelView?.syncFromSettings(settings.copy(flags = adjusted))
         }
         val linesChanged = adjusted.lines != settings.flags.lines
         settings = settings.copy(flags = adjusted)
@@ -1038,71 +1060,6 @@ class PoolOverlayService : Service() {
         overlayView?.showToast("Theme: ${theme.name}")
     }
 
-    private fun toggleLock() {
-        locked = !locked
-        overlayView?.locked = locked
-        if (!locked) {
-            closePanel()
-            openTableEditor()
-            overlayView?.showToast("Unlocked 🔓 — drag table or grips")
-        } else {
-            closeTableEditor()
-            panelView?.syncFromSettings(settings, locked)
-            overlayView?.showToast("Locked 🔒")
-        }
-    }
-
-    private fun openTableEditor() {
-        if (tableEditView != null) return
-        val edit = TableEditOverlayView(
-            context = this,
-            initialRect = settings.tableRect,
-            ballRadiusProvider = { settings.ballRadius },
-            overlayOrigin = { overlayOriginOnScreen() },
-            onRectChanged = { newRect ->
-                val dx = newRect.left - settings.tableRect.left
-                val dy = newRect.top - settings.tableRect.top
-                val movedOnly = newRect.width == settings.tableRect.width && newRect.height == settings.tableRect.height
-                val nextM = if (movedOnly) PointF2(settings.marker.x + dx, settings.marker.y + dy) else settings.marker
-                settings = settings.copy(
-                    tableRect = newRect,
-                    marker = PoolAimGeometry.clampToRect(nextM, newRect)
-                )
-                syncAllViews()
-            },
-            onAutoAlign = { autoAlignTableViaShizuku() },
-            onLock = {
-                locked = true
-                overlayView?.locked = true
-                closeTableEditor()
-                saveConfig(silent = true)
-                overlayView?.showToast("Locked 🔒 & saved")
-            },
-            onReset = {
-                resetLayout()
-                tableEditView?.updateRect(settings.tableRect)
-            }
-        )
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        }
-        windowManager.addView(edit, params)
-        tableEditView = edit
-    }
-
-    private fun closeTableEditor() {
-        tableEditView?.let { safeRemoveView(it) }
-        tableEditView = null
-    }
-
     private fun resetLayout() {
         val defaults = defaultLandscapeSettings()
         settings = settings.copy(
@@ -1110,7 +1067,8 @@ class PoolOverlayService : Service() {
             marker = defaults.marker
         )
         syncAllViews()
-        overlayView?.showToast("Reset table alignment")
+        scheduleAutoSave()
+        overlayView?.showToast("Reset to official 2.00:1 alignment")
     }
 
     private fun saveConfig(silent: Boolean = false) {
@@ -1124,10 +1082,18 @@ class PoolOverlayService : Service() {
 
     private fun loadConfig() {
         val defaults = defaultLandscapeSettings()
-        settings = PoolAimConfig.load(configFile, defaults)
+        val loaded = PoolAimConfig.load(configFile, defaults)
+        settings = if (PoolAimSettings.isValidTableAspect(loaded.tableRect)) {
+            loaded
+        } else {
+            loaded.copy(
+                tableRect = defaults.tableRect,
+                marker = PoolAimGeometry.clampToRect(loaded.marker, defaults.tableRect)
+            )
+        }
         if (settings.flags.lines) addMarkerHandle() else removeMarkerHandle()
         syncAllViews()
-        panelView?.syncFromSettings(settings, locked)
+        panelView?.syncFromSettings(settings)
         overlayView?.showToast("Settings loaded ✔")
     }
 
@@ -1146,7 +1112,6 @@ class PoolOverlayService : Service() {
 
     private fun removeAllOverlays() {
         closeBallPicker()
-        closeTableEditor()
         closePanel()
         removeMarkerHandle()
         safeRemoveView(hideButton)

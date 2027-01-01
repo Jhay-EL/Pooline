@@ -22,14 +22,13 @@ import com.example.pooline.core.PoolAimThemes
 class PoolAimPanelView(
     context: Context,
     initialSettings: PoolAimSettings,
-    initialLocked: Boolean,
     private val onFlagsChanged: (PoolAimFlags) -> Unit,
     private val onThicknessChanged: (Int) -> Unit,
     private val onLineOpacityChanged: (Float) -> Unit,
     private val onOpacityChanged: (Float) -> Unit,
     private val onThemeSelected: (PoolAimTheme) -> Unit,
     private val onPickBall: () -> Unit,
-    private val onToggleLock: () -> Unit,
+    private val onAutoAlign: () -> Unit,
     private val onReset: () -> Unit,
     private val onSave: () -> Unit,
     private val onLoad: () -> Unit,
@@ -39,14 +38,12 @@ class PoolAimPanelView(
 
     private val density = resources.displayMetrics.density
     private var flags: PoolAimFlags = initialSettings.flags
-    private var locked: Boolean = initialLocked
 
     private val switches = LinkedHashMap<String, Switch>()
     private var syncing = false
     private lateinit var thickSeek: SeekBar
     private lateinit var lineOpacitySeek: SeekBar
     private lateinit var opacitySeek: SeekBar
-    private lateinit var lockButton: TextView
 
     init {
         isVerticalScrollBarEnabled = false
@@ -153,16 +150,15 @@ class PoolAimPanelView(
         container.addView(swatchRow)
 
         // Actions
-        lockButton = makeGridButton(lockLabel(locked)) { onToggleLock() }
         addActionRow(
             container,
             makeGridButton("🎯 Tap Ball", Color.rgb(52, 211, 153)) { onPickBall() },
-            lockButton
+            makeGridButton("✨ Align Table", Color.rgb(56, 189, 248)) { onAutoAlign() }
         )
         addActionRow(container, makeGridButton("Save") { onSave() }, makeGridButton("Load") { onLoad() })
         addActionRow(
             container,
-            makeGridButton("Reset Table") { onReset() },
+            makeGridButton("Reset Defaults") { onReset() },
             makeGridButton("Stop Overlay", Color.rgb(248, 113, 113)) { onStopOverlay() }
         )
 
@@ -177,10 +173,9 @@ class PoolAimPanelView(
         addView(container)
     }
 
-    fun syncFromSettings(settings: PoolAimSettings, isLocked: Boolean) {
+    fun syncFromSettings(settings: PoolAimSettings) {
         syncing = true
         flags = settings.flags
-        locked = isLocked
         switches["lines"]?.isChecked = flags.lines
         switches["playableOnly"]?.isChecked = flags.playableOnly
         switches["combo"]?.isChecked = flags.combo
@@ -197,12 +192,8 @@ class PoolAimPanelView(
         thickSeek.progress = (settings.lineThickness - 1).coerceIn(0, 9)
         lineOpacitySeek.progress = ((settings.lineOpacity * 100).toInt() - 15).coerceIn(0, 85)
         opacitySeek.progress = ((settings.overlayOpacity * 100).toInt() - 30).coerceIn(0, 70)
-        lockButton.text = lockLabel(locked)
         syncing = false
     }
-
-    private fun lockLabel(isLocked: Boolean): String =
-        if (isLocked) "Unlock Table 🔓" else "Lock Table 🔒"
 
     private fun sectionLabel(text: String): TextView = TextView(context).apply {
         this.text = text

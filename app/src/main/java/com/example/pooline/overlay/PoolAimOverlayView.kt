@@ -62,12 +62,6 @@ class PoolAimOverlayView(context: Context) : View(context) {
             postInvalidate()
         }
 
-    var locked: Boolean = true
-        set(value) {
-            field = value
-            postInvalidate()
-        }
-
     var activeHandle: Boolean = false
         set(value) {
             field = value
@@ -818,7 +812,6 @@ class PoolAimOverlayView(context: Context) : View(context) {
             ""
         }
         val text = when {
-            !locked -> "🔓 Unlocked  ·  Drag grips, nudge, or Auto-Align"
             bestShot != null -> {
                 val deg = bestShot.cutAngleDeg.roundToInt()
                 val combo = bestShot.combination
@@ -834,7 +827,7 @@ class PoolAimOverlayView(context: Context) : View(context) {
                     else -> "${suitPrefix}🎯 Cut ${deg}°  ·  ${bestShot.difficulty}  ·  Ghost Ready"
                 }
             }
-            scanStale -> "🔒 Locked  ·  Manual position  ·  Tap 🎯 to rescan"
+            scanStale -> "Manual position  ·  Tap 🎯 to rescan"
             scannedBalls.isNotEmpty() && settings.flags.playableOnly && hasCueBall && !anyPlayableShot ->
                 "${suitPrefix}No clear shot  ·  Tap 🎯 to switch ball"
             scannedBalls.isNotEmpty() && !hasCueBall ->
@@ -843,10 +836,10 @@ class PoolAimOverlayView(context: Context) : View(context) {
                 if (suitPrefix.isNotEmpty()) {
                     "${suitPrefix}Tap 🎯 to switch"
                 } else {
-                    "🔒 Locked  ·  ${scannedBalls.size} balls scanned  ·  Tap 🎯 to switch"
+                    "${scannedBalls.size} balls scanned  ·  Tap 🎯 to switch"
                 }
             }
-            else -> "🔒 Locked  ·  Pocket Lines  ·  Tap 🎯 on any ball"
+            else -> "Pocket Lines  ·  Tap 🎯 on any ball"
         }
         val padH = 14f * density
         val h = 24f * density
