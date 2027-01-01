@@ -170,7 +170,9 @@ object PoolAimGeometry {
     const val MAX_COMBO_FIRST_CUT_DEG = 68f
     const val MAX_COMBO_SECOND_CUT_DEG = 58f
     private const val SIDE_POCKET_JAW_HALF_RADII = 2.05f
-    private const val CORNER_POCKET_JAW_OFFSET_RADII = 2.35f
+    private const val CORNER_POCKET_JAW_OFFSET_RADII = 2.50f
+    private const val SIDE_JAW_BOUNCE_EXCL_RADII = SIDE_POCKET_JAW_HALF_RADII + 0.15f
+    private const val CORNER_JAW_BOUNCE_EXCL_RADII = CORNER_POCKET_JAW_OFFSET_RADII + 0.15f
     private const val BALL_CLEARANCE_FACTOR = 2.00f
     private const val BALL_TIGHT_FACTOR = 2.28f
     private const val SELF_BALL_IGNORE_FACTOR = 1.45f
@@ -232,9 +234,14 @@ object PoolAimGeometry {
             return emptyList()
         }
         val playRect = if (ballRadius > 0f) rect.inset(ballRadius) else rect
-        val clampedStart = clampToRect(start, playRect)
-        var cx = clampedStart.x
-        var cy = clampedStart.y
+        // Keep rail-frozen / near-rail start points exact when shooting away from that rail
+        // (avoids an artificial angle kink between the drawn first leg and the reflected leg).
+        var cx = start.x.coerceIn(rect.left, rect.right)
+        var cy = start.y.coerceIn(rect.top, rect.bottom)
+        if (cx < playRect.left && vx <= 0f) cx = playRect.left
+        if (cx > playRect.right && vx >= 0f) cx = playRect.right
+        if (cy < playRect.top && vy <= 0f) cy = playRect.top
+        if (cy > playRect.bottom && vy >= 0f) cy = playRect.bottom
         val segments = ArrayList<Segment>(maxBanks.coerceAtLeast(0))
 
         repeat(max(0, maxBanks)) {
@@ -678,7 +685,6 @@ object PoolAimGeometry {
         includeShortRailSideBanks: Boolean = true
     ): List<EvaluatedBankPocketLine> {
         val entries = pocketEntryCenters(rect, ballRadius)
-        val pockets = pocketCenters(rect)
         val banks = if (includeShortRailSideBanks) {
             allRailBankPocketLines(ball, rect, ballRadius)
         } else {
@@ -728,8 +734,8 @@ object PoolAimGeometry {
                 continue
             }
 
-            // Bounce point lands in a pocket mouth (won't bounce off flat cushion)
-            val hitsPocketMouth = pockets.any { dist(b.railHit, it) < ballRadius * 2.15f }
+            // Bounce point lands inside a pocket mouth or on a curved/beveled jaw knuckle
+            val hitsPocketMouth = hitsRailPocketJaw(b.railHit, rect, ballRadius)
             if (hitsPocketMouth) {
                 out.add(
                     EvaluatedBankPocketLine(
@@ -921,6 +927,40 @@ object PoolAimGeometry {
     }
 
     /**
+     * Returns true if a ball-center bounce point [railHit] on `rect.inset(ballRadius)` lands
+     * inside a pocket opening or on a rounded/45°-beveled pocket jaw knuckle instead of a flat
+     * cushion rail segment (checks along-rail distance from corners and side pockets rather than
+     * 2D Euclidean distance, which under-counted by the 1R inset offset).
+     */
+    fun hitsRailPocketJaw(railHit: PointF2, rect: Rect4, ballRadius: Float): Boolean {
+        val play = rect.inset(ballRadius)
+        val railTol = max(1.5f, ballRadius * 0.25f)
+        val cornerExcl = ballRadius * CORNER_JAW_BOUNCE_EXCL_RADII
+        val sideExcl = ballRadius * SIDE_JAW_BOUNCE_EXCL_RADII
+
+        val onTopOrBottom = abs(railHit.y - play.top) <= railTol ||
+            abs(railHit.y - play.bottom) <= railTol
+        if (onTopOrBottom) {
+            if (railHit.x < rect.left + cornerExcl || railHit.x > rect.right - cornerExcl) {
+                return true
+            }
+            if (abs(railHit.x - rect.centerX) < sideExcl) {
+                return true
+            }
+        }
+
+        val onLeftOrRight = abs(railHit.x - play.left) <= railTol ||
+            abs(railHit.x - play.right) <= railTol
+        if (onLeftOrRight) {
+            if (railHit.y < rect.top + cornerExcl || railHit.y > rect.bottom - cornerExcl) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /**
      * Compute exact 1-rail bank shot lines from [ball] off the opposite inset cushions into pockets:
      * - Top rail -> bottom pockets (P4, P5, P6)
      * - Bottom rail -> top pockets (P1, P2, P3)
@@ -933,7 +973,7 @@ object PoolAimGeometry {
         ballRadius: Float
     ): List<BankPocketLine> {
         val play = rect.inset(ballRadius)
-        val clampedBall = clampToRect(ball, play)
+        val startBall = clampToRect(ball, rect)
         val entries = pocketEntryCenters(rect, ballRadius)
         val pockets = pocketCenters(rect)
         // Pairs of (pocketIndex, railId): 0=top, 1=bottom, 2=left, 3=right
@@ -952,8 +992,8 @@ object PoolAimGeometry {
                 2 -> PointF2(2f * play.left - entry.x, entry.y)
                 else -> PointF2(2f * play.right - entry.x, entry.y)
             }
-            val railHit = intersectRail(clampedBall, mirrored, play, railId) ?: continue
-            if (dist(clampedBall, railHit) < ballRadius * 1.5f || dist(railHit, entry) < ballRadius * 2.5f) {
+            val railHit = intersectRail(startBall, mirrored, play, railId) ?: continue
+            if (dist(startBall, railHit) < ballRadius * 1.5f || dist(railHit, entry) < ballRadius * 2.5f) {
                 continue
             }
             // Extend visual endpoint cleanly to the pocket center while keeping railHit exact
@@ -973,7 +1013,7 @@ object PoolAimGeometry {
         ballRadius: Float
     ): List<BankPocketLine> {
         val play = rect.inset(ballRadius)
-        val clampedBall = clampToRect(ball, play)
+        val startBall = clampToRect(ball, rect)
         val entries = pocketEntryCenters(rect, ballRadius)
         val pockets = pocketCenters(rect)
         val bankSpecs = listOf(
@@ -991,8 +1031,8 @@ object PoolAimGeometry {
                 2 -> PointF2(2f * play.left - entry.x, entry.y)
                 else -> PointF2(2f * play.right - entry.x, entry.y)
             }
-            val railHit = intersectRail(clampedBall, mirrored, play, railId) ?: continue
-            if (dist(clampedBall, railHit) < ballRadius * 1.5f || dist(railHit, entry) < ballRadius * 2.5f) {
+            val railHit = intersectRail(startBall, mirrored, play, railId) ?: continue
+            if (dist(startBall, railHit) < ballRadius * 1.5f || dist(railHit, entry) < ballRadius * 2.5f) {
                 continue
             }
             out.add(BankPocketLine(pocketIndex = pocketIdx, railHit = railHit, pocket = pockets[pocketIdx]))
@@ -1165,7 +1205,6 @@ object PoolAimGeometry {
         val clearance = ballRadius * BALL_CLEARANCE_FACTOR
         val play = rect.inset(ballRadius)
         val entries = pocketEntryCenters(rect, ballRadius)
-        val pockets = pocketCenters(rect)
 
         var best: Triple<Int, PointF2, Float>? = null
 
@@ -1180,8 +1219,8 @@ object PoolAimGeometry {
             )
             for ((mirrored, railId) in mirrors) {
                 val railHit = intersectRail(obj, mirrored, play, railId) ?: continue
-                // Skip degenerate bounces right inside any pocket mouth
-                if (pockets.any { dist(railHit, it) < ballRadius * 2.15f }) continue
+                // Skip bounces landing inside any pocket mouth or on a beveled/curved jaw knuckle
+                if (hitsRailPocketJaw(railHit, rect, ballRadius)) continue
                 if (dist(railHit, entry) < ballRadius * 2.5f || dist(obj, railHit) < ballRadius * 1.5f) continue
 
                 val angle = trueCutAngle(cue, obj, railHit, ballRadius)
@@ -1221,7 +1260,6 @@ object PoolAimGeometry {
         val clearance = ballRadius * BALL_CLEARANCE_FACTOR
         val play = rect.inset(ballRadius)
         val entries = pocketEntryCenters(rect, ballRadius)
-        val pockets = pocketCenters(rect)
         val railMargin = ballRadius * 0.55f
 
         var best: KickShotInfo? = null
@@ -1249,7 +1287,7 @@ object PoolAimGeometry {
             )
             for ((mirrored, railId) in mirrors) {
                 val railHit = intersectRail(cue, mirrored, play, railId) ?: continue
-                if (pockets.any { dist(railHit, it) < ballRadius * 2.15f }) continue
+                if (hitsRailPocketJaw(railHit, rect, ballRadius)) continue
                 if (dist(cue, railHit) < ballRadius * 1.5f || dist(railHit, ghost) < ballRadius * 1.5f) continue
 
                 val angle = trueCutAngle(railHit, obj, entry, ballRadius)

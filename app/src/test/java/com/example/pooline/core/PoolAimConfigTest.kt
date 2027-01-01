@@ -1,6 +1,8 @@
 package com.example.pooline.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
@@ -104,5 +106,28 @@ class PoolAimConfigTest {
 
         // Unknown color resets to first theme
         assertEquals(first, PoolAimThemes.nextTheme(0xFF123456.toInt()))
+    }
+
+    @Test
+    fun testDefaultForScreenUsesOfficialTwoToOneAspectOnPhoneAndTablet() {
+        val phone = PoolAimSettings.defaultForScreen(2400, 1080)
+        assertEquals(
+            PoolAimSettings.TABLE_ASPECT_RATIO,
+            phone.tableRect.width / phone.tableRect.height,
+            1e-3f
+        )
+        assertTrue(PoolAimSettings.isValidTableAspect(phone.tableRect))
+
+        val tablet = PoolAimSettings.defaultForScreen(2048, 1536)
+        assertEquals(
+            PoolAimSettings.TABLE_ASPECT_RATIO,
+            tablet.tableRect.width / tablet.tableRect.height,
+            1e-3f
+        )
+        assertTrue(PoolAimSettings.isValidTableAspect(tablet.tableRect))
+
+        // Out-of-spec crooked table rects must be rejected by isValidTableAspect
+        assertFalse(PoolAimSettings.isValidTableAspect(Rect4(0f, 0f, 896f, 467f))) // old 1.918:1 rubber overshoot
+        assertFalse(PoolAimSettings.isValidTableAspect(Rect4(0f, 0f, 1000f, 420f)))
     }
 }

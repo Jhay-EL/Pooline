@@ -386,4 +386,83 @@ class PoolAimGeometryTest {
         val eightPartners = BallSuitClassifier.eligibleComboPartners(scanned, PointF2(700f, 350f), PlayerSuit.EIGHT_BALL, filterEnabled = true, ballRadius = ballR)
         assertTrue("No combination partners allowed on 8-ball", eightPartners.isEmpty())
     }
+
+    @Test
+    fun hitsRailPocketJawRejectsCornerAndSideKnuckleBounces() {
+        val table = Rect4(100f, 100f, 1100f, 600f) // 1000x500 (exact 2:1)
+        val ballR = 14.8f
+        val play = table.inset(ballR)
+
+        // Old 2D 2.15R circle check missed bounces at 2.00R along-rail from side pocket
+        // and 2.10R..2.50R along-rail from corners because of the 1R vertical inset offset.
+        val sideKnuckleHit = PointF2(table.centerX + ballR * 2.00f, play.top)
+        assertTrue(
+            "Side pocket jaw knuckle at 2.00R along rail must be rejected",
+            PoolAimGeometry.hitsRailPocketJaw(sideKnuckleHit, table, ballR)
+        )
+
+        val cornerKnuckleHitHoriz = PointF2(table.left + ballR * 2.40f, play.top)
+        assertTrue(
+            "Corner jaw knuckle at 2.40R along top rail must be rejected",
+            PoolAimGeometry.hitsRailPocketJaw(cornerKnuckleHitHoriz, table, ballR)
+        )
+
+        val cornerKnuckleHitVert = PointF2(play.left, table.bottom - ballR * 2.40f)
+        assertTrue(
+            "Corner jaw knuckle at 2.40R along left rail must be rejected",
+            PoolAimGeometry.hitsRailPocketJaw(cornerKnuckleHitVert, table, ballR)
+        )
+
+        // Clean flat-rail bounce well inside the flat cushion span must be accepted
+        val flatTopHit = PointF2(table.left + table.width * 0.25f, play.top)
+        assertFalse(
+            "Flat top-left cushion midpoint must be valid for banking",
+            PoolAimGeometry.hitsRailPocketJaw(flatTopHit, table, ballR)
+        )
+        val flatLeftHit = PointF2(play.left, table.centerY)
+        assertFalse(
+            "Flat left cushion midpoint must be valid for banking",
+            PoolAimGeometry.hitsRailPocketJaw(flatLeftHit, table, ballR)
+        )
+    }
+
+    @Test
+    fun nearRailBankMaintainsExactReflectionWithoutClampingBend() {
+        val table = Rect4(0f, 0f, 800f, 400f)
+        val ballR = 12.6f
+        val play = table.inset(ballR)
+        val entries = PoolAimGeometry.pocketEntryCenters(table, ballR)
+        // Ball sitting slightly inside the 1R top rail zone (e.g. rail-frozen or 1-2px tight calibration)
+        val railFrozenBall = PointF2(260f, table.top + ballR * 0.65f)
+
+        val banks = PoolAimGeometry.allRailBankPocketLines(railFrozenBall, table, ballR)
+        // Bottom-rail bank into top-right corner (P2) must reflect exactly from railFrozenBall
+        val p2BottomBank = banks.firstOrNull {
+            it.pocketIndex == 2 && kotlin.math.abs(it.railHit.y - play.bottom) < 1e-2f
+        }
+        assertNotNull("Expected bottom-rail bank into top-right corner", p2BottomBank)
+        val incoming = PoolAimGeometry.unit(railFrozenBall, p2BottomBank!!.railHit)
+        val outgoing = PoolAimGeometry.unit(p2BottomBank.railHit, entries[2])
+        assertEquals(incoming.x, outgoing.x, 1e-3f)
+        assertEquals(-incoming.y, outgoing.y, 1e-3f)
+    }
+
+    @Test
+    fun nearRailCueKickHasZeroClampingAngleKink() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 14.8f
+        val play = table.inset(ballR)
+        // Cue ball sitting 4px below play.bottom (near bottom rail) shooting up-right toward right rail
+        val cue = PointF2(820f, play.bottom + 4f)
+        val dir = PoolAimGeometry.unit(cue, PointF2(play.right, 380f))
+        val segs = PoolAimGeometry.bankSegments(cue, dir, table, maxBanks = 2, ballRadius = ballR)
+        assertEquals(2, segs.size)
+        // First segment must start at the exact unclamped cue position (no upward clamp kink!)
+        assertEquals(cue.x, segs[0].start.x, 1e-3f)
+        assertEquals(cue.y, segs[0].start.y, 1e-3f)
+        val inDir = PoolAimGeometry.unit(segs[0].start, segs[0].end)
+        val outDir = PoolAimGeometry.unit(segs[1].start, segs[1].end)
+        assertEquals(-inDir.x, outDir.x, 1e-3f)
+        assertEquals(inDir.y, outDir.y, 1e-3f)
+    }
 }

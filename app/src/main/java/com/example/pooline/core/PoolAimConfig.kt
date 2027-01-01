@@ -45,19 +45,42 @@ data class PoolAimSettings(
         get() = (tableRect.width * DEFAULT_BALL_RADIUS_RATIO).coerceAtLeast(4f)
 
     companion object {
-        const val DEFAULT_BALL_RADIUS_RATIO = 0.0155f
+        // Measured directly from real 8 Ball Pool gameplay frames (3D rendered balls & in-game
+        // white aim circle against exact 2.000:1 inner cushion noses: 36.25/2452 = 0.01478,
+        // 17.5/1186 = 0.01476, 26.8/1801 = 0.01488).
+        const val DEFAULT_BALL_RADIUS_RATIO = 0.01480f
+        const val TABLE_ASPECT_RATIO = 2.000f
+        private const val MIN_VALID_TABLE_ASPECT = 1.92f
+        private const val MAX_VALID_TABLE_ASPECT = 2.08f
+
+        fun isValidTableAspect(rect: Rect4): Boolean {
+            val aspect = rect.width / rect.height
+            return aspect in MIN_VALID_TABLE_ASPECT..MAX_VALID_TABLE_ASPECT
+        }
 
         fun defaultForScreen(screenWidth: Int, screenHeight: Int): PoolAimSettings {
             val w = screenWidth.coerceAtLeast(320).toFloat()
             val h = screenHeight.coerceAtLeast(240).toFloat()
-            // Pixel-exact calibration to 8 Ball Pool inner blue cushion noses:
-            // top=24.63%, bottom=89.94% (height=65.31%), aspect=1.990:1, centerX=49.65%.
-            val top = h * 0.2463f
-            val maxTableW = w * 0.86f
-            val tableH = (h * 0.6531f).coerceAtMost(maxTableW / 1.990f).coerceAtLeast(80f)
-            val tableW = (tableH * 1.990f).coerceAtMost(maxTableW).coerceAtLeast(120f)
-            val left = (w * 0.4965f - tableW * 0.5f).coerceIn(0f, (w - tableW).coerceAtLeast(0f))
-            val rect = Rect4(left, top, left + tableW, top + tableH)
+            val screenAspect = w / h
+
+            val rect = if (screenAspect < 1.55f) {
+                // Tablet / 4:3–16:10 layout (iPad/iPadHD pack from resolutionSettings.plist:
+                // playable width = 793.5 / 1024 = 77.49% of width, exact 2.000:1 aspect).
+                val tableW = (w * 0.7749f).coerceAtLeast(120f)
+                val tableH = (tableW / TABLE_ASPECT_RATIO).coerceAtLeast(80f)
+                val left = ((w - tableW) * 0.5f).coerceIn(0f, (w - tableW).coerceAtLeast(0f))
+                val top = ((h - tableH) * 0.58f).coerceIn(0f, (h - tableH).coerceAtLeast(0f))
+                Rect4(left, top, left + tableW, top + tableH)
+            } else {
+                // Phone landscape layout (HD pack from resolutionSettings.plist:
+                // top=24.63%, bottom=89.94% (height=65.31%), aspect=2.000:1, centerX=49.65%).
+                val top = h * 0.2463f
+                val maxTableW = w * 0.86f
+                val tableH = (h * 0.6531f).coerceAtMost(maxTableW / TABLE_ASPECT_RATIO).coerceAtLeast(80f)
+                val tableW = (tableH * TABLE_ASPECT_RATIO).coerceAtMost(maxTableW).coerceAtLeast(120f)
+                val left = (w * 0.4965f - tableW * 0.5f).coerceIn(0f, (w - tableW).coerceAtLeast(0f))
+                Rect4(left, top, left + tableW, top + tableH)
+            }
             return PoolAimSettings(
                 tableRect = rect,
                 p1 = PointF2(rect.left + rect.width * 0.25f, rect.centerY),
