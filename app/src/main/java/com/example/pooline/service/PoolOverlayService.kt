@@ -900,6 +900,7 @@ class PoolOverlayService : Service() {
             allowCombo = settings.flags.combo,
             allowBank = settings.flags.bank,
             allowKick = settings.flags.kick,
+            maxMultiRails = if (settings.flags.multiRail) PoolAimGeometry.MAX_MULTI_RAIL_BOUNCES else 1,
             overlayOrigin = { overlayOriginOnScreen() },
             onSuitSelectionChanged = { overrideSuit, showAll ->
                 manualSuitOverride = overrideSuit

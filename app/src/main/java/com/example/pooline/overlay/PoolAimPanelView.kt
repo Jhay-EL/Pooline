@@ -93,7 +93,8 @@ class PoolAimPanelView(
         addToggleRow(container, "single", "✨ Focus best shot", flags.single) { flags = flags.copy(single = it) }
         addToggleRow(container, "redline", "🔴 Redline / amber warnings", flags.redline) { flags = flags.copy(redline = it) }
         addToggleRow(container, "bank", "Bank shot pocket lines", flags.bank) { flags = flags.copy(bank = it) }
-        addToggleRow(container, "kick", "⚡ 1-rail kick fallback", flags.kick) { flags = flags.copy(kick = it) }
+        addToggleRow(container, "kick", "⚡ Snooker kick & escape", flags.kick) { flags = flags.copy(kick = it) }
+        addToggleRow(container, "multiRail", "🔥 Full-power multi-rail (1–8)", flags.multiRail) { flags = flags.copy(multiRail = it) }
         addToggleRow(container, "snap", "🎯 1-shot Shizuku table scan", flags.snap) { flags = flags.copy(snap = it) }
         addToggleRow(container, "suitFilter", "🎱 Filter Solids / Stripes", flags.suitFilter) { flags = flags.copy(suitFilter = it) }
         addToggleRow(container, "hud", "Top status pill", flags.hud) { flags = flags.copy(hud = it) }
@@ -186,6 +187,7 @@ class PoolAimPanelView(
         switches["redline"]?.isChecked = flags.redline
         switches["bank"]?.isChecked = flags.bank
         switches["kick"]?.isChecked = flags.kick
+        switches["multiRail"]?.isChecked = flags.multiRail
         switches["snap"]?.isChecked = flags.snap
         switches["suitFilter"]?.isChecked = flags.suitFilter
         switches["hud"]?.isChecked = flags.hud

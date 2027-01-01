@@ -23,7 +23,8 @@ data class PoolAimFlags(
     val playableOnly: Boolean = true,
     val combo: Boolean = true,
     val solidLines: Boolean = false,
-    val tableOverlay: Boolean = true
+    val tableOverlay: Boolean = true,
+    val multiRail: Boolean = true
 )
 
 /**
@@ -161,7 +162,8 @@ object PoolAimConfig {
             appendLine("    \"playable_only\": ${s.flags.playableOnly},")
             appendLine("    \"combo\": ${s.flags.combo},")
             appendLine("    \"solid_lines\": ${s.flags.solidLines},")
-            appendLine("    \"table_overlay\": ${s.flags.tableOverlay}")
+            appendLine("    \"table_overlay\": ${s.flags.tableOverlay},")
+            appendLine("    \"multi_rail\": ${s.flags.multiRail}")
             appendLine("  },")
             appendLine("  \"visuals\": {")
             appendLine("    \"thickness\": ${s.lineThickness.coerceIn(1, 10)},")
@@ -206,7 +208,8 @@ object PoolAimConfig {
                 playableOnly = togglesMap["playable_only"] as? Boolean ?: fallback.flags.playableOnly,
                 combo = togglesMap["combo"] as? Boolean ?: fallback.flags.combo,
                 solidLines = togglesMap["solid_lines"] as? Boolean ?: fallback.flags.solidLines,
-                tableOverlay = togglesMap["table_overlay"] as? Boolean ?: fallback.flags.tableOverlay
+                tableOverlay = togglesMap["table_overlay"] as? Boolean ?: fallback.flags.tableOverlay,
+                multiRail = togglesMap["multi_rail"] as? Boolean ?: fallback.flags.multiRail
             )
         } else {
             fallback.flags

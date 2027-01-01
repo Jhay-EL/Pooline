@@ -465,4 +465,129 @@ class PoolAimGeometryTest {
         assertEquals(-inDir.x, outDir.x, 1e-3f)
         assertEquals(inDir.y, outDir.y, 1e-3f)
     }
+
+    @Test
+    fun snookeredCueBehindEightBallFindsMultiRailKickToFrozenObjectBall() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 14.8f
+        val cue = PointF2(860f, 465f)
+        val eightBall = PointF2(836f, 440f)
+        val fiveBall = PointF2(20f, 225f)
+        val obstacles = listOf(cue, eightBall, fiveBall)
+
+        val shot = PoolAimGeometry.computeGhostShot(
+            cue = cue,
+            obj = fiveBall,
+            rect = table,
+            ballRadius = ballR,
+            obstacles = obstacles,
+            allowKickFallback = true,
+            maxMultiRails = 8
+        )
+        assertNotNull("Should find a kick or escape around the 8-ball snooker", shot)
+        assertTrue("Must bounce off at least 1 cushion rail", shot!!.kickRailHits.isNotEmpty())
+        assertTrue("Bounce count must be within 1..8", shot.kickRailHits.size in 1..8)
+        assertNotNull("Should include cue power guidance", shot.recommendedPowerPct)
+
+        val clearance = ballR * 2.0f
+        var prev = cue
+        for (hit in shot.kickRailHits) {
+            assertFalse("Bounce $hit must not hit a pocket jaw", PoolAimGeometry.hitsRailPocketJaw(hit, table, ballR))
+            assertTrue(
+                "Cue leg $prev -> $hit must clear 8-ball",
+                PoolAimGeometry.pointToSegmentDistance(eightBall, prev, hit) >= clearance - 1e-2f
+            )
+            prev = hit
+        }
+        assertTrue(
+            "Final leg $prev -> ${shot.ghostBall} must clear 8-ball",
+            PoolAimGeometry.pointToSegmentDistance(eightBall, prev, shot.ghostBall) >= clearance - 1e-2f
+        )
+    }
+
+    @Test
+    fun denseSnookerFindsHighRailKickOrEscapeUpToEightRails() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 14.8f
+        val cue = PointF2(150f, 430f)
+        val target = PointF2(850f, 110f)
+        val blockers = listOf(
+            PointF2(220f, 390f),
+            PointF2(260f, 340f),
+            PointF2(320f, 390f),
+            PointF2(180f, 330f),
+            PointF2(500f, 250f),
+            PointF2(500f, 120f),
+            PointF2(780f, 180f)
+        )
+        val obstacles = listOf(cue, target) + blockers
+
+        val kick = PoolAimGeometry.computeBestKickShot(
+            cue = cue,
+            obj = target,
+            rect = table,
+            ballRadius = ballR,
+            obstacles = obstacles,
+            maxRails = 8,
+            allowEscapeFallback = true
+        )
+        assertNotNull("Should find a multi-rail kick/escape path up to 8 rails", kick)
+        assertTrue("Rail hits must be 1..8", kick!!.railHits.size in 1..8)
+        assertTrue("Power estimate must be in 25..100", kick.recommendedPowerPct in 25..100)
+        for (hit in kick.railHits) {
+            assertFalse("Bounce $hit must avoid pocket jaws", PoolAimGeometry.hitsRailPocketJaw(hit, table, ballR))
+        }
+    }
+
+    @Test
+    fun allPocketsBlockedFallsBackToMultiRailSnookerEscape() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 14.8f
+        val cue = PointF2(850f, 430f)
+        val obj = PointF2(200f, 250f)
+        val blockers = listOf(
+            PointF2(790f, 412f),
+            PointF2(100f, 130f),
+            PointF2(350f, 125f),
+            PointF2(560f, 140f),
+            PointF2(100f, 370f),
+            PointF2(350f, 375f),
+            PointF2(560f, 360f)
+        )
+        val shot = PoolAimGeometry.computeGhostShot(
+            cue = cue,
+            obj = obj,
+            rect = table,
+            ballRadius = ballR,
+            obstacles = listOf(cue, obj) + blockers,
+            allowKickFallback = true,
+            maxMultiRails = 8
+        )
+        assertNotNull("Should still return a legal snooker escape when all pockets are blocked", shot)
+        assertTrue("Must be flagged as contact-only snooker escape", shot!!.isEscapeOnly)
+        assertTrue("Must use at least 1 cushion", shot.kickRailHits.isNotEmpty())
+        assertEquals(2f * ballR, PoolAimGeometry.dist(shot.ghostBall, obj), 0.5f)
+    }
+
+    @Test
+    fun multiRailBankSolverFindsTwoToEightRailBankWhenDirectAndOneRailBlocked() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 14.8f
+        val cue = PointF2(180f, 250f)
+        val obj = PointF2(420f, 250f)
+        val multi = PoolAimGeometry.bestClearMultiRailBankPocket(
+            cue = cue,
+            obj = obj,
+            rect = table,
+            ballRadius = ballR,
+            obstacles = listOf(cue, obj),
+            minRails = 2,
+            maxRails = 8
+        )
+        assertNotNull("Should find a valid multi-rail (2..8) object-ball bank", multi)
+        assertTrue("Should bounce off at least 2 cushions", multi!!.railHits.size in 2..8)
+        for (hit in multi.railHits) {
+            assertFalse("Bank bounce must clear pocket jaws", PoolAimGeometry.hitsRailPocketJaw(hit, table, ballR))
+        }
+    }
 }

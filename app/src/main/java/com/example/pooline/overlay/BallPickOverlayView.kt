@@ -46,6 +46,7 @@ class BallPickOverlayView(
     private val allowCombo: Boolean = true,
     private val allowBank: Boolean = true,
     private val allowKick: Boolean = true,
+    private val maxMultiRails: Int = PoolAimGeometry.MAX_MULTI_RAIL_BOUNCES,
     private val overlayOrigin: () -> Pair<Int, Int>,
     private val onSuitSelectionChanged: (manualOverride: PlayerSuit?, showAll: Boolean) -> Unit = { _, _ -> },
     private val onPreviewPoint: (PointF2, Boolean) -> PointF2,
@@ -214,7 +215,8 @@ class BallPickOverlayView(
                 allObstacles = allObstacles,
                 allowCombo = allowCombo,
                 allowBank = allowBank,
-                allowKick = allowKick
+                allowKick = allowKick,
+                maxMultiRails = maxMultiRails
             )
         }
         ballAvailability = map
