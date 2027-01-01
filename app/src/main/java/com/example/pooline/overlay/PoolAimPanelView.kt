@@ -86,6 +86,7 @@ class PoolAimPanelView(
         // Toggles
         container.addView(sectionLabel("SHOT GUIDES"))
         addToggleRow(container, "lines", "Show pocket lines", flags.lines) { flags = flags.copy(lines = it) }
+        addToggleRow(container, "tableOverlay", "Show table outline", flags.tableOverlay) { flags = flags.copy(tableOverlay = it) }
         addToggleRow(container, "playableOnly", "✅ Possible shots only", flags.playableOnly) { flags = flags.copy(playableOnly = it) }
         addToggleRow(container, "combo", "🔗 Combination (plant) shots", flags.combo) { flags = flags.copy(combo = it) }
         addToggleRow(container, "ghost", "👻 Ghost ball & deflection", flags.ghost) { flags = flags.copy(ghost = it) }
@@ -177,6 +178,7 @@ class PoolAimPanelView(
         syncing = true
         flags = settings.flags
         switches["lines"]?.isChecked = flags.lines
+        switches["tableOverlay"]?.isChecked = flags.tableOverlay
         switches["playableOnly"]?.isChecked = flags.playableOnly
         switches["combo"]?.isChecked = flags.combo
         switches["ghost"]?.isChecked = flags.ghost

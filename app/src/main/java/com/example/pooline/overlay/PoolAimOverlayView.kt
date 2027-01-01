@@ -359,18 +359,19 @@ class PoolAimOverlayView(context: Context) : View(context) {
             PoolAimGeometry.dist(it, s.marker) > ballR * 1.45f
         }
 
-        // 1. Table cushion outline
-        tempRect.set(s.tableRect.left, s.tableRect.top, s.tableRect.right, s.tableRect.bottom)
-        canvas.drawRoundRect(tempRect, cornerRadius, cornerRadius, borderPaint)
+        // 1 & 2. Optional table cushion outline + 6 pocket entry-mouth rings
+        if (flags.tableOverlay) {
+            tempRect.set(s.tableRect.left, s.tableRect.top, s.tableRect.right, s.tableRect.bottom)
+            canvas.drawRoundRect(tempRect, cornerRadius, cornerRadius, borderPaint)
 
-        // 2. Pocket entry-mouth rings
-        val entries = PoolAimGeometry.pocketEntryCenters(s.tableRect, ballR)
-        ringPaint.color = rgba(195)
-        ringPaint.strokeWidth = 1.4f * density
-        entryDotPaint.color = rgba(215)
-        for (e in entries) {
-            canvas.drawCircle(e.x, e.y, pocketRadius, ringPaint)
-            canvas.drawCircle(e.x, e.y, 2.0f * density, entryDotPaint)
+            val entries = PoolAimGeometry.pocketEntryCenters(s.tableRect, ballR)
+            ringPaint.color = rgba(195)
+            ringPaint.strokeWidth = 1.4f * density
+            entryDotPaint.color = rgba(215)
+            for (e in entries) {
+                canvas.drawCircle(e.x, e.y, pocketRadius, ringPaint)
+                canvas.drawCircle(e.x, e.y, 2.0f * density, entryDotPaint)
+            }
         }
 
         var bestShot: GhostShotInfo? = null

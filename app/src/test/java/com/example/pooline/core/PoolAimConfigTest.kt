@@ -29,7 +29,8 @@ class PoolAimConfigTest {
                 suitFilter = false,
                 playableOnly = false,
                 combo = false,
-                solidLines = true
+                solidLines = true,
+                tableOverlay = false
             ),
             lineThickness = 5,
             overlayOpacity = 0.5f,
@@ -61,7 +62,7 @@ class PoolAimConfigTest {
               "color": [999, -1, "x"],
               "table_rect": [0, 0, 1, 1],
               "last_target": "evil",
-              "toggles": {"lines": "yes", "ghost": false, "suit_filter": 123, "playable_only": "nope", "combo": false, "solid_lines": true}
+              "toggles": {"lines": "yes", "ghost": false, "suit_filter": 123, "playable_only": "nope", "combo": false, "solid_lines": true, "table_overlay": 0}
             }
         """.trimIndent()
         val out = PoolAimConfig.sanitize(raw, fallback)
@@ -77,6 +78,7 @@ class PoolAimConfigTest {
         assertEquals(fallback.flags.playableOnly, out.flags.playableOnly)
         assertEquals(false, out.flags.combo)
         assertEquals(true, out.flags.solidLines)
+        assertEquals(fallback.flags.tableOverlay, out.flags.tableOverlay)
         assertEquals(fallback.colorArgb, out.colorArgb)
     }
 
