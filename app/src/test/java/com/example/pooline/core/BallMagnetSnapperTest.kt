@@ -223,6 +223,167 @@ class BallMagnetSnapperTest {
         )
     }
 
+    @Test
+    fun detectTableRectSnapsToInnerCushionNoseThroughSameHueCushionRubberAndVignette() {
+        val w = 640
+        val h = 360
+        val woodBorder = argb(95, 22, 12)
+        val cushionRubber = argb(48, 136, 182)   // same cyan/blue hue as felt!
+        val noseHighlight = argb(88, 200, 240)   // sharp inner cushion nose ridge
+        val underShadow = argb(12, 68, 98)       // dark drop-shadow just inside the nose
+        val pixels = IntArray(w * h) { woodBorder }
+
+        // True inner cushion-nose rect: (100, 70) -> (540, 290) => 440x220 (exact 2.00:1)
+        val left = 100
+        val top = 70
+        val right = 540
+        val bottom = 290
+        val rubberThick = 12
+
+        // 1. Same-hue cushion rubber outside the inner nose
+        for (y in (top - rubberThick)..(bottom + rubberThick)) {
+            for (x in (left - rubberThick)..(right + rubberThick)) {
+                pixels[y * w + x] = cushionRubber
+            }
+        }
+        // 2. Bright 2px cushion-nose bevel highlight immediately outside inner rect
+        for (x in (left - 1)..(right + 1)) {
+            pixels[(top - 1) * w + x] = noseHighlight
+            pixels[(top - 2) * w + x] = noseHighlight
+            pixels[(bottom + 1) * w + x] = noseHighlight
+            pixels[(bottom + 2) * w + x] = noseHighlight
+        }
+        for (y in (top - 1)..(bottom + 1)) {
+            pixels[y * w + (left - 1)] = noseHighlight
+            pixels[y * w + (left - 2)] = noseHighlight
+            pixels[y * w + (right + 1)] = noseHighlight
+            pixels[y * w + (right + 2)] = noseHighlight
+        }
+        // 3. Vignetted felt interior (bright center spotlight, darker outer edges) + cushion shadow
+        val cx = (left + right) * 0.5
+        val cy = (top + bottom) * 0.5
+        for (y in top..bottom) {
+            for (x in left..right) {
+                val edgeDist = minOf(x - left, right - x, y - top, bottom - y)
+                if (edgeDist <= 2) {
+                    pixels[y * w + x] = underShadow
+                } else {
+                    val nx = (x - cx) / 220.0
+                    val ny = (y - cy) / 110.0
+                    val vig = (1.0 - 0.55 * (nx * nx + ny * ny)).coerceIn(0.35, 1.0)
+                    val r = (105 * vig).toInt().coerceIn(22, 130)
+                    val g = (190 * vig).toInt().coerceIn(95, 205)
+                    val b = (212 * vig).toInt().coerceIn(135, 225)
+                    pixels[y * w + x] = argb(r, g, b)
+                }
+            }
+        }
+        // Scatter a few balls including near the cushion
+        drawDisc(pixels, w, h, 200, top + 8, 7, argb(245, 245, 245))
+        drawDisc(pixels, w, h, 390, 180, 7, argb(220, 35, 35))
+
+        val frame = ArgbFrame(w, h, pixels)
+        val detected = BallMagnetSnapper.detectTableRect(frame, screenWidth = 1280, screenHeight = 720)
+        assertTrue("Table rect should be detected on shaded 8BP-style table", detected != null)
+        // Screen coords are 2x frame coords -> expected (200, 140, 1080, 580)
+        assertEquals(200f, detected!!.left, 3.0f)
+        assertEquals(140f, detected.top, 3.0f)
+        assertEquals(1080f, detected.right, 3.0f)
+        assertEquals(580f, detected.bottom, 3.0f)
+    }
+
+    @Test
+    fun detectTableRectHandlesDarkNeutralFeltTable() {
+        val w = 640
+        val h = 360
+        val bg = argb(18, 22, 30)
+        val cushionGray = argb(58, 58, 58)
+        val noseGray = argb(122, 122, 122)
+        val shadowGray = argb(10, 10, 10)
+        val feltGray = argb(68, 68, 68)
+        val pixels = IntArray(w * h) { bg }
+
+        val left = 100
+        val top = 70
+        val right = 540
+        val bottom = 290
+        val rubberThick = 12
+
+        for (y in (top - rubberThick)..(bottom + rubberThick)) {
+            for (x in (left - rubberThick)..(right + rubberThick)) {
+                pixels[y * w + x] = cushionGray
+            }
+        }
+        for (x in (left - 1)..(right + 1)) {
+            pixels[(top - 1) * w + x] = noseGray
+            pixels[(bottom + 1) * w + x] = noseGray
+        }
+        for (y in (top - 1)..(bottom + 1)) {
+            pixels[y * w + (left - 1)] = noseGray
+            pixels[y * w + (right + 1)] = noseGray
+        }
+        for (y in top..bottom) {
+            for (x in left..right) {
+                val edgeDist = minOf(x - left, right - x, y - top, bottom - y)
+                pixels[y * w + x] = if (edgeDist <= 2) shadowGray else feltGray
+            }
+        }
+
+        val frame = ArgbFrame(w, h, pixels)
+        val detected = BallMagnetSnapper.detectTableRect(frame, screenWidth = 1280, screenHeight = 720)
+        assertTrue("Dark neutral felt table (Golden/Lucky Shot style) should be detected", detected != null)
+        assertEquals(200f, detected!!.left, 3.0f)
+        assertEquals(140f, detected.top, 3.0f)
+        assertEquals(1080f, detected.right, 3.0f)
+        assertEquals(580f, detected.bottom, 3.0f)
+    }
+
+    @Test
+    fun detectTableRectReconstructsOccludedRailFromOfficialAspectRatio() {
+        val w = 640
+        val h = 360
+        val woodBorder = argb(95, 22, 12)
+        val cushionRubber = argb(48, 136, 182)
+        val noseHighlight = argb(88, 200, 240)
+        val underShadow = argb(12, 68, 98)
+        val feltBlue = argb(45, 145, 185)
+        val pixels = IntArray(w * h) { woodBorder }
+
+        val left = 100
+        val top = 70
+        val right = 540
+        val bottom = 290
+        val rubberThick = 12
+
+        for (y in (top - rubberThick)..(bottom + rubberThick)) {
+            for (x in (left - rubberThick)..(right + rubberThick)) {
+                pixels[y * w + x] = cushionRubber
+            }
+        }
+        // Highlight + shadow on Top, Bottom, and Left ONLY — omit Right ridge to simulate full occlusion!
+        for (x in (left - 1)..(right + 1)) {
+            pixels[(top - 1) * w + x] = noseHighlight
+            pixels[(bottom + 1) * w + x] = noseHighlight
+        }
+        for (y in (top - 1)..(bottom + 1)) {
+            pixels[y * w + (left - 1)] = noseHighlight
+        }
+        for (y in top..bottom) {
+            for (x in left..right) {
+                val nearLockedEdge = (y - top <= 2) || (bottom - y <= 2) || (x - left <= 2)
+                pixels[y * w + x] = if (nearLockedEdge) underShadow else feltBlue
+            }
+        }
+
+        val frame = ArgbFrame(w, h, pixels)
+        val detected = BallMagnetSnapper.detectTableRect(frame, screenWidth = 1280, screenHeight = 720)
+        assertTrue("Should reconstruct occluded right cushion using official 2.00:1 aspect", detected != null)
+        assertEquals(200f, detected!!.left, 3.0f)
+        assertEquals(140f, detected.top, 3.0f)
+        assertEquals(1080f, detected.right, 4.0f)
+        assertEquals(580f, detected.bottom, 3.0f)
+    }
+
     private fun argb(r: Int, g: Int, b: Int): Int =
         (0xFF shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
 

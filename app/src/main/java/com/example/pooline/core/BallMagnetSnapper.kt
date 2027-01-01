@@ -493,10 +493,13 @@ object BallMagnetSnapper {
     }
 
     /**
-     * Automatically detects the inner cushion rectangle of the pool table in [frame] by
-     * estimating the dominant table felt color in the table interior and finding the exact
-     * horizontal/vertical felt-coverage boundaries. Returns screen coordinates or null if
-     * no valid ~2:1 table felt region is found.
+     * Automatically detects the inner cushion-nose rectangle of the pool table in [frame]:
+     * 1. Estimates the dominant felt color/hue inside the seed interior (handling both chromatic
+     *    vignetted felt like blue/green/red tables and dark neutral felt like Golden/Lucky Shot).
+     * 2. Finds the coarse felt-plus-cushion coverage bounding box.
+     * 3. Refines all 4 edges via median luminance profiles along the flat cushion spans to lock
+     *    sub-pixel onto the sharp dark-under-shadow -> bright-cushion-nose highlight ridge
+     *    (falling back cleanly to the coarse felt boundary on flat/unshaded tables).
      */
     fun detectTableRect(
         frame: ArgbFrame,
@@ -527,10 +530,10 @@ object BallMagnetSnapper {
             )
         }
 
-        val felt = estimateFeltModel(frame, seedRect)
+        val (felt, chromaticFelt) = estimateTableFeltModel(frame, seedRect)
         val hsv = FloatArray(3)
 
-        // Build per-row felt coverage across the horizontal interior band
+        // Build per-row felt-or-shadow coverage across the horizontal interior band
         val bandX0 = (frame.width * 0.12f).roundToInt().coerceIn(0, frame.width - 1)
         val bandX1 = (frame.width * 0.88f).roundToInt().coerceIn(bandX0 + 1, frame.width - 1)
         val rowFeltCount = IntArray(frame.height)
@@ -540,28 +543,28 @@ object BallMagnetSnapper {
             var count = 0
             var x = bandX0
             while (x <= bandX1) {
-                if (isFelt(frame.getPixel(x, y), felt, hsv)) count++
+                if (isTableSurfacePixel(frame.getPixel(x, y), felt, chromaticFelt, hsv)) count++
                 x += colStep
             }
             rowFeltCount[y] = count
             if (count > maxRowFelt) maxRowFelt = count
         }
-        if (maxRowFelt < 25) return null
+        if (maxRowFelt < 20) return null
 
         val rowThresh = (maxRowFelt * 0.45f).roundToInt().coerceAtLeast(10)
-        val (topY, bottomY) = findLongestRun(rowFeltCount, rowThresh) ?: return null
-        val tableH = bottomY - topY
-        if (tableH < frame.height * 0.32f) return null
+        val (coarseTop, coarseBottom) = findLongestRun(rowFeltCount, rowThresh) ?: return null
+        val coarseH = coarseBottom - coarseTop
+        if (coarseH < frame.height * 0.30f) return null
 
-        // Build per-column felt coverage strictly inside [topY..bottomY]
+        // Build per-column felt-or-shadow coverage strictly inside [coarseTop..coarseBottom]
         val colFeltCount = IntArray(frame.width)
-        val rowStep = max(1, tableH / 90)
+        val rowStep = max(1, coarseH / 90)
         var maxColFelt = 0
         for (x in 0 until frame.width) {
             var count = 0
-            var y = topY
-            while (y <= bottomY) {
-                if (isFelt(frame.getPixel(x, y), felt, hsv)) count++
+            var y = coarseTop
+            while (y <= coarseBottom) {
+                if (isTableSurfacePixel(frame.getPixel(x, y), felt, chromaticFelt, hsv)) count++
                 y += rowStep
             }
             colFeltCount[x] = count
@@ -570,19 +573,298 @@ object BallMagnetSnapper {
         if (maxColFelt < 15) return null
 
         val colThresh = (maxColFelt * 0.45f).roundToInt().coerceAtLeast(8)
-        val (leftX, rightX) = findLongestRun(colFeltCount, colThresh) ?: return null
-        val tableW = rightX - leftX
-        if (tableW < frame.width * 0.40f) return null
+        val (coarseLeft, coarseRight) = findLongestRun(colFeltCount, colThresh) ?: return null
+        val coarseW = coarseRight - coarseLeft
+        if (coarseW < frame.width * 0.38f) return null
 
-        val aspect = tableW.toFloat() / tableH.toFloat()
+        // Refine all 4 coarse boundaries to the exact inner cushion-nose highlight ridge.
+        // Sample along the flat cushion segments (avoiding corner/side pockets & center logo),
+        // taking the median luminance so balls sitting on or near a rail are completely ignored.
+        val horizSamples = IntArray(32)
+        for (i in 0 until 16) {
+            horizSamples[i] = (coarseLeft + coarseW * (0.18f + 0.24f * i / 15f))
+                .roundToInt().coerceIn(0, frame.width - 1)
+            horizSamples[16 + i] = (coarseLeft + coarseW * (0.58f + 0.24f * i / 15f))
+                .roundToInt().coerceIn(0, frame.width - 1)
+        }
+        val vertSamples = IntArray(24) { i ->
+            (coarseTop + coarseH * (0.20f + 0.60f * i / 23f))
+                .roundToInt().coerceIn(0, frame.height - 1)
+        }
+        val hScratch = FloatArray(horizSamples.size)
+        val vScratch = FloatArray(vertSamples.size)
+
+        val rowMedianLuma: (Int) -> Float = { y ->
+            for (i in horizSamples.indices) {
+                hScratch[i] = pixelLuma(frame.getPixel(horizSamples[i], y))
+            }
+            hScratch.sort()
+            hScratch[hScratch.size / 2]
+        }
+        val colMedianLuma: (Int) -> Float = { x ->
+            for (i in vertSamples.indices) {
+                vScratch[i] = pixelLuma(frame.getPixel(x, vertSamples[i]))
+            }
+            vScratch.sort()
+            vScratch[vScratch.size / 2]
+        }
+
+        val cx = (coarseLeft + coarseRight) * 0.5f
+        val cy = (coarseTop + coarseBottom) * 0.5f
+        val topRes = findCushionNoseEdge(
+            coarse = coarseTop,
+            centerCoord = cy,
+            inwardExtent = (coarseH * 0.12f).roundToInt().coerceAtLeast(8),
+            outwardExtent = (coarseH * 0.10f).roundToInt().coerceAtLeast(8),
+            limit = frame.height,
+            profileFn = rowMedianLuma
+        )
+        val bottomRes = findCushionNoseEdge(
+            coarse = coarseBottom,
+            centerCoord = cy,
+            inwardExtent = (coarseH * 0.12f).roundToInt().coerceAtLeast(8),
+            outwardExtent = (coarseH * 0.10f).roundToInt().coerceAtLeast(8),
+            limit = frame.height,
+            profileFn = rowMedianLuma
+        )
+        val leftRes = findCushionNoseEdge(
+            coarse = coarseLeft,
+            centerCoord = cx,
+            inwardExtent = (coarseW * 0.08f).roundToInt().coerceAtLeast(8),
+            outwardExtent = (coarseW * 0.06f).roundToInt().coerceAtLeast(8),
+            limit = frame.width,
+            profileFn = colMedianLuma
+        )
+        val rightRes = findCushionNoseEdge(
+            coarse = coarseRight,
+            centerCoord = cx,
+            inwardExtent = (coarseW * 0.08f).roundToInt().coerceAtLeast(8),
+            outwardExtent = (coarseW * 0.06f).roundToInt().coerceAtLeast(8),
+            limit = frame.width,
+            profileFn = colMedianLuma
+        )
+
+        var refinedTop = topRes.pos
+        var refinedBottom = bottomRes.pos
+        var refinedLeft = leftRes.pos
+        var refinedRight = rightRes.pos
+
+        // If 1 or 2 cushions were temporarily occluded (e.g. a popup or ball cluster along one rail),
+        // reconstruct the missing cushion edge(s) from the locked pair using the official 2.000:1 aspect.
+        val officialAspect = PoolAimSettings.TABLE_ASPECT_RATIO
+        if (topRes.locked && bottomRes.locked && !(leftRes.locked && rightRes.locked)) {
+            val expectedW = (refinedBottom - refinedTop) * officialAspect
+            when {
+                leftRes.locked -> refinedRight = (refinedLeft + expectedW).coerceAtMost(frame.width - 1f)
+                rightRes.locked -> refinedLeft = (refinedRight - expectedW).coerceAtLeast(0f)
+                else -> {
+                    refinedLeft = (cx - expectedW * 0.5f).coerceAtLeast(0f)
+                    refinedRight = (cx + expectedW * 0.5f).coerceAtMost(frame.width - 1f)
+                }
+            }
+        } else if (leftRes.locked && rightRes.locked && !(topRes.locked && bottomRes.locked)) {
+            val expectedH = (refinedRight - refinedLeft) / officialAspect
+            when {
+                topRes.locked -> refinedBottom = (refinedTop + expectedH).coerceAtMost(frame.height - 1f)
+                bottomRes.locked -> refinedTop = (refinedBottom - expectedH).coerceAtLeast(0f)
+                else -> {
+                    refinedTop = (cy - expectedH * 0.5f).coerceAtLeast(0f)
+                    refinedBottom = (cy + expectedH * 0.5f).coerceAtMost(frame.height - 1f)
+                }
+            }
+        }
+
+        val tableW = refinedRight - refinedLeft
+        val tableH = refinedBottom - refinedTop
+        if (tableW < frame.width * 0.38f || tableH < frame.height * 0.30f) return null
+
+        val aspect = tableW / tableH
         if (aspect !in 1.65f..2.35f) return null
 
         return Rect4(
-            left = leftX / sx,
-            top = topY / sy,
-            right = rightX / sx,
-            bottom = bottomY / sy
+            left = refinedLeft / sx,
+            top = refinedTop / sy,
+            right = refinedRight / sx,
+            bottom = refinedBottom / sy
         ).normalized()
+    }
+
+    private data class NoseEdgeResult(val pos: Float, val locked: Boolean)
+
+    private fun estimateTableFeltModel(frame: ArgbFrame, table: Rect4): Pair<FeltModel, Boolean> {
+        val rs = ArrayList<Int>(128)
+        val gs = ArrayList<Int>(128)
+        val bs = ArrayList<Int>(128)
+        val hues = ArrayList<Float>(128)
+        val hsv = FloatArray(3)
+        val insetX = table.width * 0.15f
+        val insetY = table.height * 0.15f
+        val x0 = (table.left + insetX).roundToInt().coerceIn(0, frame.width - 1)
+        val x1 = (table.right - insetX).roundToInt().coerceIn(x0, frame.width - 1)
+        val y0 = (table.top + insetY).roundToInt().coerceIn(0, frame.height - 1)
+        val y1 = (table.bottom - insetY).roundToInt().coerceIn(y0, frame.height - 1)
+        val stepX = max(1, (x1 - x0) / 14)
+        val stepY = max(1, (y1 - y0) / 10)
+
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val argb = frame.getPixel(x, y)
+                rs.add((argb ushr 16) and 0xFF)
+                gs.add((argb ushr 8) and 0xFF)
+                bs.add(argb and 0xFF)
+                rgbToHsv(argb, hsv)
+                if (hsv[1] >= 0.22f && hsv[2] in 0.12f..0.94f) {
+                    hues.add(hsv[0])
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        if (rs.isEmpty()) return FeltModel(35, 135, 175, 195f) to true
+        rs.sort()
+        gs.sort()
+        bs.sort()
+        val chromatic = hues.size >= (rs.size * 0.45f)
+        val medHue = if (hues.isEmpty()) 195f else {
+            hues.sort()
+            hues[hues.size / 2]
+        }
+        return FeltModel(
+            r = rs[rs.size / 2],
+            g = gs[gs.size / 2],
+            b = bs[bs.size / 2],
+            hue = medHue
+        ) to chromatic
+    }
+
+    private fun isTableSurfacePixel(
+        argb: Int,
+        felt: FeltModel,
+        chromaticFelt: Boolean,
+        hsv: FloatArray
+    ): Boolean {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        val rgbDist = abs(r - felt.r) + abs(g - felt.g) + abs(b - felt.b)
+        if (rgbDist <= 62) return true
+        return if (chromaticFelt) {
+            rgbToHsv(argb, hsv)
+            val diff = abs(hsv[0] - felt.hue)
+            val hDiff = min(diff, 360f - diff)
+            hsv[1] >= 0.25f && hsv[2] in 0.10f..0.95f && hDiff <= 18f
+        } else {
+            val spread = max(r, max(g, b)) - min(r, min(g, b))
+            spread <= 22 && rgbDist <= 95
+        }
+    }
+
+    /**
+     * Walks outward from well inside the felt past [coarse] and locates the FIRST (innermost)
+     * sharp dark-shadow -> bright-cushion-nose luminance transition. Returns [coarse] with
+     * `locked = false` when no cushion shadow/highlight ridge is present (e.g., flat test frames).
+     */
+    private fun findCushionNoseEdge(
+        coarse: Int,
+        centerCoord: Float,
+        inwardExtent: Int,
+        outwardExtent: Int,
+        limit: Int,
+        profileFn: (Int) -> Float
+    ): NoseEdgeResult {
+        val outDir = if (coarse < centerCoord) -1 else 1
+        val startIn = coarse - outDir * inwardExtent
+        val endOut = coarse + outDir * outwardExtent
+        val coords = ArrayList<Int>(inwardExtent + outwardExtent + 2)
+        var c = startIn
+        while (if (outDir < 0) c >= endOut else c <= endOut) {
+            if (c in 1 until limit - 1) coords.add(c)
+            c += outDir
+        }
+        if (coords.size < 8) return NoseEdgeResult(coarse.toFloat(), locked = false)
+
+        val prof = FloatArray(coords.size) { i -> profileFn(coords[i]) }
+        val innerCount = max(3, prof.size / 4)
+        val innerSlice = FloatArray(innerCount) { prof[it] }
+        innerSlice.sort()
+        val innerLuma = innerSlice[innerCount / 2]
+
+        data class NoseCandidate(val idx: Int, val jump: Float, val step: Float, val pos: Float)
+        val candidates = ArrayList<NoseCandidate>()
+        for (i in 2 until coords.size - 2) {
+            val lo = min(prof[i - 1], prof[i])
+            val hi = max(prof[i + 1], prof[i + 2])
+            val jump = hi - lo
+            val localStep = prof[i + 1] - prof[i]
+            if (jump >= 28f && localStep >= 12f && lo < innerLuma * 0.85f) {
+                candidates.add(
+                    NoseCandidate(
+                        idx = i,
+                        jump = jump,
+                        step = localStep,
+                        pos = 0.5f * (coords[i] + coords[i + 1])
+                    )
+                )
+            }
+        }
+        if (candidates.isEmpty()) return NoseEdgeResult(coarse.toFloat(), locked = false)
+
+        val maxJump = candidates.maxOf { it.jump }
+        val peaks = ArrayList<NoseCandidate>()
+        var clusterBest = candidates[0]
+        var prevIdx = candidates[0].idx
+        for (k in 1 until candidates.size) {
+            val cand = candidates[k]
+            if (cand.idx <= prevIdx + 3) {
+                if (cand.step > clusterBest.step) clusterBest = cand
+            } else {
+                peaks.add(clusterBest)
+                clusterBest = cand
+            }
+            prevIdx = cand.idx
+        }
+        peaks.add(clusterBest)
+
+        // Pick the FIRST (innermost) strong peak so we never overshoot to the outer wood frame,
+        // then interpolate the 65% shadow-valley -> bright-nose-ridge crossing so bilinear-scaled
+        // phone screenshots lock onto the true cushion nose rather than the dark shadow foot.
+        for (pk in peaks) {
+            if (pk.jump >= maxJump * 0.45f) {
+                var valleyIdx = pk.idx
+                for (j in max(0, pk.idx - 3)..pk.idx) {
+                    if (prof[j] < prof[valleyIdx]) valleyIdx = j
+                }
+                var ridgeIdx = min(coords.lastIndex, pk.idx + 1)
+                for (j in (pk.idx + 1)..min(coords.lastIndex, pk.idx + 4)) {
+                    if (prof[j] > prof[ridgeIdx]) {
+                        ridgeIdx = j
+                    } else if (prof[j] < prof[ridgeIdx] - 8f) {
+                        break
+                    }
+                }
+                val targetLuma = prof[valleyIdx] + (prof[ridgeIdx] - prof[valleyIdx]) * 0.65f
+                var subPos = pk.pos
+                for (j in valleyIdx until ridgeIdx) {
+                    if (prof[j] <= targetLuma && prof[j + 1] >= targetLuma) {
+                        val denom = (prof[j + 1] - prof[j]).coerceAtLeast(1e-3f)
+                        val frac = ((targetLuma - prof[j]) / denom).coerceIn(0f, 1f)
+                        subPos = coords[j] + frac * (coords[j + 1] - coords[j])
+                        break
+                    }
+                }
+                return NoseEdgeResult(subPos, locked = true)
+            }
+        }
+        return NoseEdgeResult(coarse.toFloat(), locked = false)
+    }
+
+    private fun pixelLuma(argb: Int): Float {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        return 0.299f * r + 0.587f * g + 0.114f * b
     }
 
     private fun findLongestRun(counts: IntArray, threshold: Int): Pair<Int, Int>? {
