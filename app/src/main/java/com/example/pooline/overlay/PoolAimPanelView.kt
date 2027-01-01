@@ -11,10 +11,12 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import com.example.pooline.core.CueProfile
 import com.example.pooline.core.PoolAimFlags
 import com.example.pooline.core.PoolAimSettings
 import com.example.pooline.core.PoolAimTheme
 import com.example.pooline.core.PoolAimThemes
+import kotlin.math.roundToInt
 
 /**
  * Clean dark glassmorphic settings drawer for Pooline Pocket Lines & Ghost-Ball aiming.
@@ -23,6 +25,7 @@ class PoolAimPanelView(
     context: Context,
     initialSettings: PoolAimSettings,
     private val onFlagsChanged: (PoolAimFlags) -> Unit,
+    private val onCueProfileChanged: (CueProfile) -> Unit,
     private val onThicknessChanged: (Int) -> Unit,
     private val onLineOpacityChanged: (Float) -> Unit,
     private val onOpacityChanged: (Float) -> Unit,
@@ -38,9 +41,21 @@ class PoolAimPanelView(
 
     private val density = resources.displayMetrics.density
     private var flags: PoolAimFlags = initialSettings.flags
+    private var cueProfile: CueProfile = initialSettings.cueProfile.sanitized()
 
     private val switches = LinkedHashMap<String, Switch>()
     private var syncing = false
+    private lateinit var forceLabel: TextView
+    private lateinit var forceSeek: SeekBar
+    private lateinit var aimLabel: TextView
+    private lateinit var aimSeek: SeekBar
+    private lateinit var spinLabel: TextView
+    private lateinit var spinSeek: SeekBar
+    private lateinit var timeLabel: TextView
+    private lateinit var timeSeek: SeekBar
+    private lateinit var reboundLabel: TextView
+    private lateinit var reboundSeek: SeekBar
+    private val sideSpinChips = LinkedHashMap<Int, TextView>()
     private lateinit var thickSeek: SeekBar
     private lateinit var lineOpacitySeek: SeekBar
     private lateinit var opacitySeek: SeekBar
@@ -106,6 +121,107 @@ class PoolAimPanelView(
                 syncing = false
             }
         }
+
+        // Cue Stick Stats & Physics Calibration
+        container.addView(sectionLabel("CUE STICK & PHYSICS"))
+        addLabeledSliderRow(
+            container,
+            labelText = formatForceLabel(cueProfile.force),
+            minVal = CueProfile.MIN_STAT,
+            maxVal = CueProfile.MAX_STAT,
+            current = cueProfile.force
+        ) { v ->
+            cueProfile = cueProfile.copy(force = v).sanitized()
+            forceLabel.text = formatForceLabel(cueProfile.force)
+            onCueProfileChanged(cueProfile)
+        }.also { (lbl, sb) -> forceLabel = lbl; forceSeek = sb }
+
+        addLabeledSliderRow(
+            container,
+            labelText = "Aim: ${cueProfile.aim}/13",
+            minVal = CueProfile.MIN_STAT,
+            maxVal = CueProfile.MAX_STAT,
+            current = cueProfile.aim
+        ) { v ->
+            cueProfile = cueProfile.copy(aim = v).sanitized()
+            aimLabel.text = "Aim: ${cueProfile.aim}/13"
+            onCueProfileChanged(cueProfile)
+        }.also { (lbl, sb) -> aimLabel = lbl; aimSeek = sb }
+
+        addLabeledSliderRow(
+            container,
+            labelText = "Spin: ${cueProfile.spin}/13",
+            minVal = CueProfile.MIN_STAT,
+            maxVal = CueProfile.MAX_STAT,
+            current = cueProfile.spin
+        ) { v ->
+            cueProfile = cueProfile.copy(spin = v).sanitized()
+            spinLabel.text = "Spin: ${cueProfile.spin}/13"
+            onCueProfileChanged(cueProfile)
+        }.also { (lbl, sb) -> spinLabel = lbl; spinSeek = sb }
+
+        addLabeledSliderRow(
+            container,
+            labelText = formatTimeLabel(cueProfile),
+            minVal = CueProfile.MIN_STAT,
+            maxVal = CueProfile.MAX_STAT,
+            current = cueProfile.time
+        ) { v ->
+            cueProfile = cueProfile.copy(time = v).sanitized()
+            timeLabel.text = formatTimeLabel(cueProfile)
+            onCueProfileChanged(cueProfile)
+        }.also { (lbl, sb) -> timeLabel = lbl; timeSeek = sb }
+
+        addLabeledSliderRow(
+            container,
+            labelText = formatReboundLabel(cueProfile.cushionRebound),
+            minVal = 85,
+            maxVal = 115,
+            current = (cueProfile.cushionRebound * 100f).roundToInt()
+        ) { pct ->
+            cueProfile = cueProfile.copy(cushionRebound = pct / 100f).sanitized()
+            reboundLabel.text = formatReboundLabel(cueProfile.cushionRebound)
+            onCueProfileChanged(cueProfile)
+        }.also { (lbl, sb) -> reboundLabel = lbl; reboundSeek = sb }
+
+        // 1-tap Active Side Spin (English) chip bar: L3 L2 L1 C R1 R2 R3
+        val englishRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (5 * density).toInt(), 0, (4 * density).toInt())
+        }
+        val englishTitle = TextView(context).apply {
+            text = "English"
+            textSize = 11.5f
+            setTextColor(Color.rgb(203, 213, 225))
+            setPadding(0, 0, (6 * density).toInt(), 0)
+        }
+        englishRow.addView(englishTitle)
+        for (level in -CueProfile.MAX_SIDE_SPIN..CueProfile.MAX_SIDE_SPIN) {
+            val chipLabel = when {
+                level < 0 -> "L${-level}"
+                level > 0 -> "R$level"
+                else -> "C"
+            }
+            val chip = TextView(context).apply {
+                text = chipLabel
+                textSize = 10.5f
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = if (level < CueProfile.MAX_SIDE_SPIN) (3 * density).toInt() else 0
+                }
+                setPadding(0, (4 * density).toInt(), 0, (4 * density).toInt())
+                setOnClickListener {
+                    cueProfile = cueProfile.copy(shotSideSpin = level).sanitized()
+                    updateSideSpinChipStyles()
+                    onCueProfileChanged(cueProfile)
+                }
+            }
+            sideSpinChips[level] = chip
+            englishRow.addView(chip)
+        }
+        container.addView(englishRow)
+        updateSideSpinChipStyles()
 
         // Appearance sliders & straight-line toggle
         container.addView(sectionLabel("APPEARANCE"))
@@ -196,7 +312,82 @@ class PoolAimPanelView(
         thickSeek.progress = (settings.lineThickness - 1).coerceIn(0, 9)
         lineOpacitySeek.progress = ((settings.lineOpacity * 100).toInt() - 15).coerceIn(0, 85)
         opacitySeek.progress = ((settings.overlayOpacity * 100).toInt() - 30).coerceIn(0, 70)
+        cueProfile = settings.cueProfile.sanitized()
+        forceLabel.text = formatForceLabel(cueProfile.force)
+        forceSeek.progress = (cueProfile.force - CueProfile.MIN_STAT).coerceIn(0, CueProfile.MAX_STAT - CueProfile.MIN_STAT)
+        aimLabel.text = "Aim: ${cueProfile.aim}/13"
+        aimSeek.progress = (cueProfile.aim - CueProfile.MIN_STAT).coerceIn(0, CueProfile.MAX_STAT - CueProfile.MIN_STAT)
+        spinLabel.text = "Spin: ${cueProfile.spin}/13"
+        spinSeek.progress = (cueProfile.spin - CueProfile.MIN_STAT).coerceIn(0, CueProfile.MAX_STAT - CueProfile.MIN_STAT)
+        timeLabel.text = formatTimeLabel(cueProfile)
+        timeSeek.progress = (cueProfile.time - CueProfile.MIN_STAT).coerceIn(0, CueProfile.MAX_STAT - CueProfile.MIN_STAT)
+        reboundLabel.text = formatReboundLabel(cueProfile.cushionRebound)
+        reboundSeek.progress = ((cueProfile.cushionRebound * 100f).roundToInt() - 85).coerceIn(0, 30)
+        updateSideSpinChipStyles()
         syncing = false
+    }
+
+    private fun formatForceLabel(force: Int): String = "Force: $force/13"
+
+    private fun formatTimeLabel(cp: CueProfile): String = "Time: ${cp.time}/13 (${cp.turnTimeSeconds}s)"
+
+    private fun formatReboundLabel(rebound: Float): String =
+        String.format("Rebound: %.2f×", rebound)
+
+    private fun updateSideSpinChipStyles() {
+        for ((level, tv) in sideSpinChips) {
+            val active = level == cueProfile.shotSideSpin
+            tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            tv.setTextColor(if (active) Color.rgb(4, 18, 11) else Color.rgb(203, 213, 225))
+            tv.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 6f * density
+                if (active) {
+                    val accent = if (level == 0) Color.rgb(56, 189, 248) else Color.rgb(244, 114, 182)
+                    setColor(accent)
+                } else {
+                    setColor(Color.argb(26, 255, 255, 255))
+                    setStroke((1 * density).toInt(), Color.argb(40, 148, 163, 184))
+                }
+            }
+        }
+    }
+
+    private fun addLabeledSliderRow(
+        parent: LinearLayout,
+        labelText: String,
+        minVal: Int,
+        maxVal: Int,
+        current: Int,
+        onChanged: (Int) -> Unit
+    ): Pair<TextView, SeekBar> {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (3 * density).toInt(), 0, (3 * density).toInt())
+        }
+        val tv = TextView(context).apply {
+            text = labelText
+            textSize = 11.5f
+            setTextColor(Color.rgb(232, 234, 240))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val sb = SeekBar(context).apply {
+            max = maxVal - minVal
+            progress = (current - minVal).coerceIn(0, max)
+            layoutParams = LinearLayout.LayoutParams((118 * density).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser && !syncing) onChanged(minVal + progress)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        row.addView(tv)
+        row.addView(sb)
+        parent.addView(row)
+        return tv to sb
     }
 
     private fun sectionLabel(text: String): TextView = TextView(context).apply {

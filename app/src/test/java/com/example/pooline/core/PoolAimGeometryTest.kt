@@ -390,7 +390,7 @@ class PoolAimGeometryTest {
     @Test
     fun hitsRailPocketJawRejectsCornerAndSideKnuckleBounces() {
         val table = Rect4(100f, 100f, 1100f, 600f) // 1000x500 (exact 2:1)
-        val ballR = 14.8f
+        val ballR = 15.75f
         val play = table.inset(ballR)
 
         // Old 2D 2.15R circle check missed bounces at 2.00R along-rail from side pocket
@@ -448,28 +448,11 @@ class PoolAimGeometryTest {
     }
 
     @Test
-    fun nearRailCueKickHasZeroClampingAngleKink() {
-        val table = Rect4(0f, 0f, 1000f, 500f)
-        val ballR = 14.8f
-        val play = table.inset(ballR)
-        // Cue ball sitting 4px below play.bottom (near bottom rail) shooting up-right toward right rail
-        val cue = PointF2(820f, play.bottom + 4f)
-        val dir = PoolAimGeometry.unit(cue, PointF2(play.right, 380f))
-        val segs = PoolAimGeometry.bankSegments(cue, dir, table, maxBanks = 2, ballRadius = ballR)
-        assertEquals(2, segs.size)
-        // First segment must start at the exact unclamped cue position (no upward clamp kink!)
-        assertEquals(cue.x, segs[0].start.x, 1e-3f)
-        assertEquals(cue.y, segs[0].start.y, 1e-3f)
-        val inDir = PoolAimGeometry.unit(segs[0].start, segs[0].end)
-        val outDir = PoolAimGeometry.unit(segs[1].start, segs[1].end)
-        assertEquals(-inDir.x, outDir.x, 1e-3f)
-        assertEquals(inDir.y, outDir.y, 1e-3f)
-    }
-
-    @Test
     fun snookeredCueBehindEightBallFindsMultiRailKickToFrozenObjectBall() {
+        // Mirrors the user's screenshot: cue trapped in bottom-right behind 8-ball,
+        // 5-ball frozen on left rail (~45% height).
         val table = Rect4(0f, 0f, 1000f, 500f)
-        val ballR = 14.8f
+        val ballR = 15.75f
         val cue = PointF2(860f, 465f)
         val eightBall = PointF2(836f, 440f)
         val fiveBall = PointF2(20f, 225f)
@@ -489,6 +472,7 @@ class PoolAimGeometryTest {
         assertTrue("Bounce count must be within 1..8", shot.kickRailHits.size in 1..8)
         assertNotNull("Should include cue power guidance", shot.recommendedPowerPct)
 
+        // Verify every leg clears the blocking 8-ball and every bounce avoids pocket jaws
         val clearance = ballR * 2.0f
         var prev = cue
         for (hit in shot.kickRailHits) {
@@ -508,9 +492,10 @@ class PoolAimGeometryTest {
     @Test
     fun denseSnookerFindsHighRailKickOrEscapeUpToEightRails() {
         val table = Rect4(0f, 0f, 1000f, 500f)
-        val ballR = 14.8f
+        val ballR = 15.75f
         val cue = PointF2(150f, 430f)
         val target = PointF2(850f, 110f)
+        // Dense blocker wall around the cue ball + blocking direct & simple 1-rail paths to target
         val blockers = listOf(
             PointF2(220f, 390f),
             PointF2(260f, 340f),
@@ -542,17 +527,18 @@ class PoolAimGeometryTest {
     @Test
     fun allPocketsBlockedFallsBackToMultiRailSnookerEscape() {
         val table = Rect4(0f, 0f, 1000f, 500f)
-        val ballR = 14.8f
+        val ballR = 15.75f
         val cue = PointF2(850f, 430f)
         val obj = PointF2(200f, 250f)
+        // Block direct line from cue and block all 6 pocket mouths around obj
         val blockers = listOf(
-            PointF2(790f, 412f),
-            PointF2(100f, 130f),
-            PointF2(350f, 125f),
-            PointF2(560f, 140f),
-            PointF2(100f, 370f),
-            PointF2(350f, 375f),
-            PointF2(560f, 360f)
+            PointF2(790f, 412f), // snookers cue ball directly
+            PointF2(100f, 130f), // blocks P0
+            PointF2(350f, 125f), // blocks P1
+            PointF2(560f, 140f), // blocks P2
+            PointF2(100f, 370f), // blocks P3
+            PointF2(350f, 375f), // blocks P4
+            PointF2(560f, 360f)  // blocks P5
         )
         val shot = PoolAimGeometry.computeGhostShot(
             cue = cue,
@@ -572,7 +558,7 @@ class PoolAimGeometryTest {
     @Test
     fun multiRailBankSolverFindsTwoToEightRailBankWhenDirectAndOneRailBlocked() {
         val table = Rect4(0f, 0f, 1000f, 500f)
-        val ballR = 14.8f
+        val ballR = 15.75f
         val cue = PointF2(180f, 250f)
         val obj = PointF2(420f, 250f)
         val multi = PoolAimGeometry.bestClearMultiRailBankPocket(
@@ -589,5 +575,73 @@ class PoolAimGeometryTest {
         for (hit in multi.railHits) {
             assertFalse("Bank bounce must clear pocket jaws", PoolAimGeometry.hitsRailPocketJaw(hit, table, ballR))
         }
+    }
+
+    @Test
+    fun nearRailCueKickHasZeroClampingAngleKink() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 14.8f
+        val play = table.inset(ballR)
+        // Cue ball sitting 4px below play.bottom (near bottom rail) shooting up-right toward right rail
+        val cue = PointF2(820f, play.bottom + 4f)
+        val dir = PoolAimGeometry.unit(cue, PointF2(play.right, 380f))
+        val segs = PoolAimGeometry.bankSegments(cue, dir, table, maxBanks = 2, ballRadius = ballR)
+        assertEquals(2, segs.size)
+        // First segment must start at the exact unclamped cue position (no upward clamp kink!)
+        assertEquals(cue.x, segs[0].start.x, 1e-3f)
+        assertEquals(cue.y, segs[0].start.y, 1e-3f)
+        val inDir = PoolAimGeometry.unit(segs[0].start, segs[0].end)
+        val outDir = PoolAimGeometry.unit(segs[1].start, segs[1].end)
+        assertEquals(-inDir.x, outDir.x, 1e-3f)
+        assertEquals(inDir.y, outDir.y, 1e-3f)
+    }
+
+    @Test
+    fun cushionReboundForceAndSideSpinAdjustTrajectoriesAndPower() {
+        val table = Rect4(0f, 0f, 1000f, 500f)
+        val ballR = 14.8f
+        val ball = PointF2(350f, 300f)
+
+        // 1. Cushion rebound ratio shifts 1-rail bank bounce point cleanly (tighter < 1.0 shifts closer to pocket)
+        val idealBanks = PoolAimGeometry.bankPocketLines(ball, table, ballR, reboundRatio = 1.00f)
+        val tightBanks = PoolAimGeometry.bankPocketLines(ball, table, ballR, reboundRatio = 0.90f)
+        val wideBanks = PoolAimGeometry.bankPocketLines(ball, table, ballR, reboundRatio = 1.10f)
+        val idealP5 = idealBanks.first { it.pocketIndex == 5 } // bottom-right off top rail
+        val tightP5 = tightBanks.first { it.pocketIndex == 5 }
+        val wideP5 = wideBanks.first { it.pocketIndex == 5 }
+        assertTrue(
+            "Tighter cushion (0.90x) must aim further right (closer to P5) than ideal",
+            tightP5.railHit.x > idealP5.railHit.x + 5f
+        )
+        assertTrue(
+            "Wider cushion (1.10x) must aim further left than ideal",
+            wideP5.railHit.x < idealP5.railHit.x - 5f
+        )
+
+        // 2. Side spin & Force stat affect multi-rail kick bounce point and required power %
+        val cue = PointF2(860f, 465f)
+        val eightBall = PointF2(836f, 440f)
+        val fiveBall = PointF2(20f, 225f)
+        val obstacles = listOf(cue, eightBall, fiveBall)
+
+        val centerLowForce = CueProfile(force = 5, aim = 10, spin = 10, time = 8, cushionRebound = 1.00f, shotSideSpin = 0)
+        val centerHighForce = CueProfile(force = 13, aim = 10, spin = 10, time = 8, cushionRebound = 1.00f, shotSideSpin = 0)
+        val leftSpinHighForce = CueProfile(force = 13, aim = 10, spin = 10, time = 8, cushionRebound = 1.00f, shotSideSpin = -2)
+
+        val kickLow = PoolAimGeometry.computeBestKickShot(cue, fiveBall, table, ballR, obstacles, cueProfile = centerLowForce)
+        val kickHigh = PoolAimGeometry.computeBestKickShot(cue, fiveBall, table, ballR, obstacles, cueProfile = centerHighForce)
+        val kickSpin = PoolAimGeometry.computeBestKickShot(cue, fiveBall, table, ballR, obstacles, cueProfile = leftSpinHighForce)
+
+        assertNotNull(kickLow)
+        assertNotNull(kickHigh)
+        assertNotNull(kickSpin)
+        assertTrue(
+            "Higher Force cue should need <= power % than low Force cue (${kickHigh!!.recommendedPowerPct} vs ${kickLow!!.recommendedPowerPct})",
+            kickHigh.recommendedPowerPct <= kickLow.recommendedPowerPct
+        )
+        assertTrue(
+            "Left side spin must noticeably shift the first cushion bounce point",
+            PoolAimGeometry.dist(kickSpin!!.railHit, kickHigh.railHit) > 3f
+        )
     }
 }

@@ -15,6 +15,7 @@ import android.widget.TextView
 import com.example.pooline.core.BallShotAvailability
 import com.example.pooline.core.BallSuitClassifier
 import com.example.pooline.core.BallType
+import com.example.pooline.core.CueProfile
 import com.example.pooline.core.DetectedBall
 import com.example.pooline.core.PlayerSuit
 import com.example.pooline.core.PointF2
@@ -47,6 +48,7 @@ class BallPickOverlayView(
     private val allowBank: Boolean = true,
     private val allowKick: Boolean = true,
     private val maxMultiRails: Int = PoolAimGeometry.MAX_MULTI_RAIL_BOUNCES,
+    private val cueProfile: CueProfile = CueProfile(),
     private val overlayOrigin: () -> Pair<Int, Int>,
     private val onSuitSelectionChanged: (manualOverride: PlayerSuit?, showAll: Boolean) -> Unit = { _, _ -> },
     private val onPreviewPoint: (PointF2, Boolean) -> PointF2,
@@ -216,7 +218,8 @@ class BallPickOverlayView(
                 allowCombo = allowCombo,
                 allowBank = allowBank,
                 allowKick = allowKick,
-                maxMultiRails = maxMultiRails
+                maxMultiRails = maxMultiRails,
+                cueProfile = cueProfile
             )
         }
         ballAvailability = map

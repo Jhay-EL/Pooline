@@ -28,6 +28,84 @@ data class PoolAimFlags(
 )
 
 /**
+ * Equipped 8 Ball Pool cue stick stats (1..13 bars: 1..10 base cue + 11..13 Cue Collection Power)
+ * plus live cushion-rebound and side-spin (English) physics parameters.
+ */
+data class CueProfile(
+    val force: Int = 8,
+    val aim: Int = 8,
+    val spin: Int = 8,
+    val time: Int = 8,
+    val cushionRebound: Float = 1.00f,
+    val shotSideSpin: Int = 0
+) {
+    /** Max single-shot cue travel distance in table widths at 100% power for this Force stat. */
+    val maxReachTableWidths: Float
+        get() = 2.4f + force.coerceIn(1, MAX_STAT) * 0.34f
+
+    /** Max feasible multi-rail bounce count reachable by this cue's Force stat. */
+    val maxFeasibleRails: Int
+        get() = when {
+            force <= 2 -> 3
+            force <= 4 -> 5
+            force <= 6 -> 6
+            force <= 8 -> 7
+            else -> PoolAimGeometry.MAX_MULTI_RAIL_BOUNCES
+        }
+
+    /** Max playable direct cut angle adjusted by the cue's Aim stat (72°..80°). */
+    val maxPlayableCutDeg: Float
+        get() = (71.5f + aim.coerceIn(1, MAX_STAT) * 0.65f).coerceIn(72f, 80f)
+
+    /** Max playable bank/kick cut angle adjusted by the cue's Aim stat (66°..75°). */
+    val maxBankCutDeg: Float
+        get() = (65.5f + aim.coerceIn(1, MAX_STAT) * 0.72f).coerceIn(66f, 75f)
+
+    /** Estimated turn shot-clock budget in seconds (~22s base + ~2.5s per Time bar). */
+    val turnTimeSeconds: Int
+        get() = (22f + time.coerceIn(1, MAX_STAT) * 2.5f).toInt()
+
+    /**
+     * Effective tangential-to-normal cushion rebound multiplier (`tan(out) / tan(in)`).
+     * Combines the user's [cushionRebound] calibration with subtle cushion compression on
+     * high-power / high-Force shots.
+     */
+    fun effectiveReboundRatio(powerPct: Int = 60): Float {
+        val highPower = ((powerPct - 70).coerceAtLeast(0) / 30f) * (force.coerceIn(1, MAX_STAT) / MAX_STAT.toFloat())
+        val compressionShift = -0.025f * highPower
+        return (cushionRebound + compressionShift).coerceIn(MIN_REBOUND, MAX_REBOUND)
+    }
+
+    /**
+     * Tangential velocity kick imparted on cushion contact by active Left/Right English
+     * (`-3..+3`), scaled by this cue's [spin] stat (`1..13`).
+     * Negative = Left English (counter-clockwise from above); Positive = Right English (clockwise).
+     */
+    fun railSpinKick(): Float {
+        if (shotSideSpin == 0) return 0f
+        val spinScale = 0.45f + (spin.coerceIn(1, MAX_STAT) / MAX_STAT.toFloat()) * 0.85f
+        return (shotSideSpin.coerceIn(-MAX_SIDE_SPIN, MAX_SIDE_SPIN) / MAX_SIDE_SPIN.toFloat()) * 0.24f * spinScale
+    }
+
+    fun sanitized(): CueProfile = CueProfile(
+        force = force.coerceIn(MIN_STAT, MAX_STAT),
+        aim = aim.coerceIn(MIN_STAT, MAX_STAT),
+        spin = spin.coerceIn(MIN_STAT, MAX_STAT),
+        time = time.coerceIn(MIN_STAT, MAX_STAT),
+        cushionRebound = if (cushionRebound.isFinite()) cushionRebound.coerceIn(MIN_REBOUND, MAX_REBOUND) else 1.00f,
+        shotSideSpin = shotSideSpin.coerceIn(-MAX_SIDE_SPIN, MAX_SIDE_SPIN)
+    )
+
+    companion object {
+        const val MIN_STAT = 1
+        const val MAX_STAT = 13
+        const val MIN_REBOUND = 0.85f
+        const val MAX_REBOUND = 1.15f
+        const val MAX_SIDE_SPIN = 3
+    }
+}
+
+/**
  * Full persisted overlay state.
  */
 data class PoolAimSettings(
@@ -37,6 +115,7 @@ data class PoolAimSettings(
     val marker: PointF2,
     val lastTarget: String = "p2",
     val flags: PoolAimFlags = PoolAimFlags(),
+    val cueProfile: CueProfile = CueProfile(),
     val lineThickness: Int = 3,
     val overlayOpacity: Float = 0.95f,
     val lineOpacity: Float = 1.0f,
@@ -165,6 +244,15 @@ object PoolAimConfig {
             appendLine("    \"table_overlay\": ${s.flags.tableOverlay},")
             appendLine("    \"multi_rail\": ${s.flags.multiRail}")
             appendLine("  },")
+            appendLine("  \"cue_profile\": {")
+            val cp = s.cueProfile.sanitized()
+            appendLine("    \"force\": ${cp.force},")
+            appendLine("    \"aim\": ${cp.aim},")
+            appendLine("    \"spin\": ${cp.spin},")
+            appendLine("    \"time\": ${cp.time},")
+            appendLine("    \"cushion_rebound\": ${cp.cushionRebound},")
+            appendLine("    \"shot_side_spin\": ${cp.shotSideSpin}")
+            appendLine("  },")
             appendLine("  \"visuals\": {")
             appendLine("    \"thickness\": ${s.lineThickness.coerceIn(1, 10)},")
             appendLine("    \"opacity\": ${s.overlayOpacity.coerceIn(0.3f, 1.0f)},")
@@ -215,6 +303,29 @@ object PoolAimConfig {
             fallback.flags
         }
 
+        val cueMap = root["cue_profile"] as? Map<*, *>
+        val cueProfile = if (cueMap != null) {
+            CueProfile(
+                force = parseNum(cueMap["force"], CueProfile.MIN_STAT.toFloat(), CueProfile.MAX_STAT.toFloat())?.toInt()
+                    ?: fallback.cueProfile.force,
+                aim = parseNum(cueMap["aim"], CueProfile.MIN_STAT.toFloat(), CueProfile.MAX_STAT.toFloat())?.toInt()
+                    ?: fallback.cueProfile.aim,
+                spin = parseNum(cueMap["spin"], CueProfile.MIN_STAT.toFloat(), CueProfile.MAX_STAT.toFloat())?.toInt()
+                    ?: fallback.cueProfile.spin,
+                time = parseNum(cueMap["time"], CueProfile.MIN_STAT.toFloat(), CueProfile.MAX_STAT.toFloat())?.toInt()
+                    ?: fallback.cueProfile.time,
+                cushionRebound = parseNum(cueMap["cushion_rebound"], CueProfile.MIN_REBOUND, CueProfile.MAX_REBOUND)
+                    ?: fallback.cueProfile.cushionRebound,
+                shotSideSpin = parseNum(
+                    cueMap["shot_side_spin"],
+                    -CueProfile.MAX_SIDE_SPIN.toFloat(),
+                    CueProfile.MAX_SIDE_SPIN.toFloat()
+                )?.toInt() ?: fallback.cueProfile.shotSideSpin
+            ).sanitized()
+        } else {
+            fallback.cueProfile
+        }
+
         val visualsMap = root["visuals"] as? Map<*, *>
         val thickness = parseNum(visualsMap?.get("thickness"), 1f, 10f)?.toInt() ?: fallback.lineThickness
         val opacity = parseNum(visualsMap?.get("opacity"), 0.3f, 1.0f) ?: fallback.overlayOpacity
@@ -228,6 +339,7 @@ object PoolAimConfig {
             marker = marker,
             lastTarget = lastTarget,
             flags = flags,
+            cueProfile = cueProfile,
             lineThickness = thickness,
             overlayOpacity = opacity,
             lineOpacity = lineOpacity,

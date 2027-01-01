@@ -33,6 +33,14 @@ class PoolAimConfigTest {
                 tableOverlay = false,
                 multiRail = false
             ),
+            cueProfile = CueProfile(
+                force = 12,
+                aim = 11,
+                spin = 10,
+                time = 9,
+                cushionRebound = 0.94f,
+                shotSideSpin = -2
+            ),
             lineThickness = 5,
             overlayOpacity = 0.5f,
             lineOpacity = 0.45f,
@@ -47,6 +55,7 @@ class PoolAimConfigTest {
         assertEquals(input.marker, out.marker)
         assertEquals("p1", out.lastTarget)
         assertEquals(input.flags, out.flags)
+        assertEquals(input.cueProfile, out.cueProfile)
         assertEquals(5, out.lineThickness)
         assertEquals(0.5f, out.overlayOpacity, 1e-4f)
         assertEquals(0.45f, out.lineOpacity, 1e-4f)
@@ -63,7 +72,8 @@ class PoolAimConfigTest {
               "color": [999, -1, "x"],
               "table_rect": [0, 0, 1, 1],
               "last_target": "evil",
-              "toggles": {"lines": "yes", "ghost": false, "suit_filter": 123, "playable_only": "nope", "combo": false, "solid_lines": true, "table_overlay": 0, "multi_rail": "fast"}
+              "toggles": {"lines": "yes", "ghost": false, "suit_filter": 123, "playable_only": "nope", "combo": false, "solid_lines": true, "table_overlay": 0, "multi_rail": "fast"},
+              "cue_profile": {"force": 99, "aim": -5, "spin": 13, "time": 0, "cushion_rebound": 5.0, "shot_side_spin": -9}
             }
         """.trimIndent()
         val out = PoolAimConfig.sanitize(raw, fallback)
@@ -81,6 +91,12 @@ class PoolAimConfigTest {
         assertEquals(true, out.flags.solidLines)
         assertEquals(fallback.flags.tableOverlay, out.flags.tableOverlay)
         assertEquals(fallback.flags.multiRail, out.flags.multiRail)
+        assertEquals(CueProfile.MAX_STAT, out.cueProfile.force)
+        assertEquals(CueProfile.MIN_STAT, out.cueProfile.aim)
+        assertEquals(13, out.cueProfile.spin)
+        assertEquals(CueProfile.MIN_STAT, out.cueProfile.time)
+        assertEquals(CueProfile.MAX_REBOUND, out.cueProfile.cushionRebound, 1e-4f)
+        assertEquals(-CueProfile.MAX_SIDE_SPIN, out.cueProfile.shotSideSpin)
         assertEquals(fallback.colorArgb, out.colorArgb)
     }
 
@@ -133,5 +149,16 @@ class PoolAimConfigTest {
         // Out-of-spec crooked table rects must be rejected by isValidTableAspect
         assertFalse(PoolAimSettings.isValidTableAspect(Rect4(0f, 0f, 896f, 467f))) // old 1.918:1 rubber overshoot
         assertFalse(PoolAimSettings.isValidTableAspect(Rect4(0f, 0f, 1000f, 420f)))
+    }
+
+    @Test
+    fun testCueProfilePhysicsScaling() {
+        val beginner = CueProfile(force = 2, aim = 2, spin = 2, time = 2, shotSideSpin = 2)
+        val legendary = CueProfile(force = 13, aim = 13, spin = 13, time = 13, shotSideSpin = 2)
+        assertTrue(legendary.maxReachTableWidths > beginner.maxReachTableWidths)
+        assertTrue(legendary.maxFeasibleRails > beginner.maxFeasibleRails)
+        assertTrue(legendary.maxPlayableCutDeg > beginner.maxPlayableCutDeg)
+        assertTrue(legendary.railSpinKick() > beginner.railSpinKick())
+        assertTrue(legendary.turnTimeSeconds > beginner.turnTimeSeconds)
     }
 }

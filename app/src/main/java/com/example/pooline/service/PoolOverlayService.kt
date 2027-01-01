@@ -901,6 +901,7 @@ class PoolOverlayService : Service() {
             allowBank = settings.flags.bank,
             allowKick = settings.flags.kick,
             maxMultiRails = if (settings.flags.multiRail) PoolAimGeometry.MAX_MULTI_RAIL_BOUNCES else 1,
+            cueProfile = settings.cueProfile,
             overlayOrigin = { overlayOriginOnScreen() },
             onSuitSelectionChanged = { overrideSuit, showAll ->
                 manualSuitOverride = overrideSuit
@@ -984,6 +985,11 @@ class PoolOverlayService : Service() {
             context = this,
             initialSettings = settings,
             onFlagsChanged = { newFlags -> onFlagsChanged(newFlags) },
+            onCueProfileChanged = { newProfile ->
+                settings = settings.copy(cueProfile = newProfile.sanitized())
+                overlayView?.settings = settings
+                scheduleAutoSave()
+            },
             onThicknessChanged = { t ->
                 settings = settings.copy(lineThickness = t.coerceIn(1, 10))
                 overlayView?.settings = settings

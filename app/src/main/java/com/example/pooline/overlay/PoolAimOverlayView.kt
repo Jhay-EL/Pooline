@@ -662,6 +662,7 @@ class PoolAimOverlayView(context: Context) : View(context) {
             }
             canvas.drawLine(prev.x, prev.y, ghost.x, ghost.y, kickRayPaint)
 
+            // When kicking to pot a snookered ball, always draw the obj -> pocket line clearly
             if (!shot.isEscapeOnly && shot.pocketIndex >= 0) {
                 linePaint.color = lineRgba(240)
                 linePaint.strokeWidth = thickPx * 1.05f
@@ -839,7 +840,8 @@ class PoolAimOverlayView(context: Context) : View(context) {
                 rect = s.tableRect,
                 ballRadius = ballR,
                 obstacles = obstacleCenters,
-                cueBall = cueBall
+                cueBall = cueBall,
+                reboundRatio = s.cueProfile.cushionRebound
             )
         } else {
             emptyList()
@@ -855,7 +857,8 @@ class PoolAimOverlayView(context: Context) : View(context) {
                 allowKickFallback = flags.kick,
                 eligibleComboPartners = eligibleComboPartners,
                 allowComboFallback = flags.combo,
-                maxMultiRails = maxRails
+                maxMultiRails = maxRails,
+                cueProfile = s.cueProfile
             )
         } else {
             null
@@ -866,6 +869,12 @@ class PoolAimOverlayView(context: Context) : View(context) {
     private fun formatPowerBadge(powerPct: Int?): String {
         if (powerPct == null) return ""
         return if (powerPct >= 92) "  ·  FULL POWER" else "  ·  ${powerPct}% Power"
+    }
+
+    private fun formatSpinBadge(sideSpin: Int): String = when {
+        sideSpin < 0 -> "  ·  L${-sideSpin} Spin"
+        sideSpin > 0 -> "  ·  R$sideSpin Spin"
+        else -> ""
     }
 
     private fun drawHud(
@@ -885,6 +894,7 @@ class PoolAimOverlayView(context: Context) : View(context) {
         } else {
             ""
         }
+        val spinTag = formatSpinBadge(settings.cueProfile.shotSideSpin)
         val text = when {
             bestShot != null -> {
                 val deg = bestShot.cutAngleDeg.roundToInt()
@@ -900,14 +910,14 @@ class PoolAimOverlayView(context: Context) : View(context) {
                         "${suitPrefix}🔗 Combo ${c1}°→${c2}°  ·  ${bestShot.difficulty}"
                     }
                     kickCount > 0 && bestShot.isEscapeOnly ->
-                        "${suitPrefix}⚡ ${kickCount}-Rail Escape${pwr}"
+                        "${suitPrefix}⚡ ${kickCount}-Rail Escape${pwr}${spinTag}"
                     kickCount > 0 ->
-                        "${suitPrefix}⚡ ${kickCount}-Rail Kick${pwr}  ·  Cut ${deg}°"
+                        "${suitPrefix}⚡ ${kickCount}-Rail Kick${pwr}${spinTag}  ·  Cut ${deg}°"
                     bankCount >= 2 ->
                         "${suitPrefix}↗ ${bankCount}-Rail Bank${pwr}  ·  Cut ${deg}°"
                     bankCount == 1 ->
                         "${suitPrefix}↗ Bank Shot${pwr}  ·  Cut ${deg}°"
-                    else -> "${suitPrefix}🎯 Cut ${deg}°  ·  ${bestShot.difficulty}  ·  Ghost Ready"
+                    else -> "${suitPrefix}🎯 Cut ${deg}°  ·  ${bestShot.difficulty}${spinTag}"
                 }
             }
             scanStale -> "Manual position  ·  Tap 🎯 to rescan"

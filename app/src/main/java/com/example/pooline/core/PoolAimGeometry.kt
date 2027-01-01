@@ -2,9 +2,12 @@ package com.example.pooline.core
 
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -309,6 +312,157 @@ object PoolAimGeometry {
             cy = hit.y
         }
         return segments
+    }
+
+    private data class PhysicsTraceResult(
+        val segments: List<Segment>,
+        val wallSequence: IntArray, // 0=top, 1=bottom, 2=left, 3=right
+        val outDir: PointF2
+    )
+
+    /**
+     * Traces [maxBanks] cushion rebounds using real cushion-restitution (`reboundRatio = e_t / e_n`)
+     * and active Left/Right side-spin deflection (`sideSpinKick`, decaying ~0.48× per bounce):
+     * - Top rail (y=min): clockwise (+spin) kicks +x
+     * - Bottom rail (y=max): clockwise (+spin) kicks -x
+     * - Right rail (x=max): clockwise (+spin) kicks +y
+     * - Left rail (x=min): clockwise (+spin) kicks -y
+     */
+    private fun tracePhysicsSegments(
+        start: PointF2,
+        angleRad: Double,
+        rect: Rect4,
+        maxBanks: Int,
+        ballRadius: Float,
+        reboundRatio: Float,
+        sideSpinKick: Float
+    ): PhysicsTraceResult? {
+        var vx = cos(angleRad).toFloat()
+        var vy = sin(angleRad).toFloat()
+        if (!vx.isFinite() || !vy.isFinite() || maxBanks <= 0) return null
+
+        val playRect = if (ballRadius > 0f) rect.inset(ballRadius) else rect
+        var cx = start.x.coerceIn(rect.left, rect.right)
+        var cy = start.y.coerceIn(rect.top, rect.bottom)
+        if (cx < playRect.left && vx <= 0f) cx = playRect.left
+        if (cx > playRect.right && vx >= 0f) cx = playRect.right
+        if (cy < playRect.top && vy <= 0f) cy = playRect.top
+        if (cy > playRect.bottom && vy >= 0f) cy = playRect.bottom
+
+        val segments = ArrayList<Segment>(maxBanks)
+        val walls = IntArray(maxBanks)
+        var curSpin = sideSpinKick
+
+        for (step in 0 until maxBanks) {
+            var bestT = Float.POSITIVE_INFINITY
+            var wallId = -1 // 0=top, 1=bottom, 2=left, 3=right
+
+            if (vx > 0f) {
+                val t = (playRect.right - cx) / vx
+                if (t > EPS && t < bestT) {
+                    bestT = t
+                    wallId = 3
+                }
+            } else if (vx < 0f) {
+                val t = (playRect.left - cx) / vx
+                if (t > EPS && t < bestT) {
+                    bestT = t
+                    wallId = 2
+                }
+            }
+
+            if (vy > 0f) {
+                val t = (playRect.bottom - cy) / vy
+                if (t > EPS && t < bestT) {
+                    bestT = t
+                    wallId = 1
+                }
+            } else if (vy < 0f) {
+                val t = (playRect.top - cy) / vy
+                if (t > EPS && t < bestT) {
+                    bestT = t
+                    wallId = 0
+                }
+            }
+
+            if (wallId < 0 || !bestT.isFinite()) return null
+            val hit = PointF2(cx + vx * bestT, cy + vy * bestT)
+            segments.add(Segment(PointF2(cx, cy), hit))
+            walls[step] = wallId
+
+            val nx: Float
+            val ny: Float
+            when (wallId) {
+                0 -> { // top rail (incoming vy < 0)
+                    ny = -vy
+                    nx = vx * reboundRatio + curSpin
+                }
+                1 -> { // bottom rail (incoming vy > 0)
+                    ny = -vy
+                    nx = vx * reboundRatio - curSpin
+                }
+                2 -> { // left rail (incoming vx < 0)
+                    nx = -vx
+                    ny = vy * reboundRatio - curSpin
+                }
+                else -> { // right rail (incoming vx > 0)
+                    nx = -vx
+                    ny = vy * reboundRatio + curSpin
+                }
+            }
+            val nLen = hypot(nx, ny)
+            if (nLen < 1e-4f) return null
+            vx = nx / nLen
+            vy = ny / nLen
+            curSpin *= 0.48f
+            cx = hit.x
+            cy = hit.y
+        }
+        return PhysicsTraceResult(segments, walls, PointF2(vx, vy))
+    }
+
+    /**
+     * Exact closed-form 1-rail bounce point on [play] for a ball traveling from [ball] to [entry]
+     * with cushion rebound angle multiplier [reboundRatio] (`tan(out) / tan(in)`).
+     */
+    private fun computeNonIdealRailHit(
+        ball: PointF2,
+        entry: PointF2,
+        play: Rect4,
+        railId: Int,
+        reboundRatio: Float
+    ): PointF2? {
+        val rho = reboundRatio.coerceIn(0.75f, 1.30f)
+        return when (railId) {
+            0 -> { // top rail
+                val d0 = ball.y - play.top
+                val d1 = entry.y - play.top
+                if (d0 <= EPS || d1 <= EPS) return null
+                val x = (entry.x * d0 + rho * ball.x * d1) / (d0 + rho * d1)
+                if (x in play.left..play.right) PointF2(x, play.top) else null
+            }
+            1 -> { // bottom rail
+                val d0 = play.bottom - ball.y
+                val d1 = play.bottom - entry.y
+                if (d0 <= EPS || d1 <= EPS) return null
+                val x = (entry.x * d0 + rho * ball.x * d1) / (d0 + rho * d1)
+                if (x in play.left..play.right) PointF2(x, play.bottom) else null
+            }
+            2 -> { // left rail
+                val d0 = ball.x - play.left
+                val d1 = entry.x - play.left
+                if (d0 <= EPS || d1 <= EPS) return null
+                val y = (entry.y * d0 + rho * ball.y * d1) / (d0 + rho * d1)
+                if (y in play.top..play.bottom) PointF2(play.left, y) else null
+            }
+            else -> { // right rail
+                val d0 = play.right - ball.x
+                val d1 = play.right - entry.x
+                if (d0 <= EPS || d1 <= EPS) return null
+                val y = (entry.y * d0 + rho * ball.y * d1) / (d0 + rho * d1)
+                if (y in play.top..play.bottom) PointF2(play.right, y) else null
+            }
+        }
     }
 
     /** Apply pocket lock-on hysteresis to the last bank segment. */
@@ -702,13 +856,14 @@ object PoolAimGeometry {
         ballRadius: Float,
         obstacles: List<PointF2> = emptyList(),
         cueBall: PointF2? = null,
-        includeShortRailSideBanks: Boolean = true
+        includeShortRailSideBanks: Boolean = true,
+        reboundRatio: Float = 1.00f
     ): List<EvaluatedBankPocketLine> {
         val entries = pocketEntryCenters(rect, ballRadius)
         val banks = if (includeShortRailSideBanks) {
-            allRailBankPocketLines(ball, rect, ballRadius)
+            allRailBankPocketLines(ball, rect, ballRadius, reboundRatio = reboundRatio)
         } else {
-            bankPocketLines(ball, rect, ballRadius)
+            bankPocketLines(ball, rect, ballRadius, reboundRatio = reboundRatio)
         }
         val validCue = cueBall?.takeIf { dist(it, ball) > ballRadius * SELF_BALL_IGNORE_FACTOR }
         val otherBalls = obstacles.filter { dist(it, ball) > ballRadius * SELF_BALL_IGNORE_FACTOR }
@@ -990,7 +1145,8 @@ object PoolAimGeometry {
     fun bankPocketLines(
         ball: PointF2,
         rect: Rect4,
-        ballRadius: Float
+        ballRadius: Float,
+        reboundRatio: Float = 1.00f
     ): List<BankPocketLine> {
         val play = rect.inset(ballRadius)
         val startBall = clampToRect(ball, rect)
@@ -1006,13 +1162,7 @@ object PoolAimGeometry {
         val out = ArrayList<BankPocketLine>(bankSpecs.size)
         for ((pocketIdx, railId) in bankSpecs) {
             val entry = entries[pocketIdx]
-            val mirrored = when (railId) {
-                0 -> PointF2(entry.x, 2f * play.top - entry.y)
-                1 -> PointF2(entry.x, 2f * play.bottom - entry.y)
-                2 -> PointF2(2f * play.left - entry.x, entry.y)
-                else -> PointF2(2f * play.right - entry.x, entry.y)
-            }
-            val railHit = intersectRail(startBall, mirrored, play, railId) ?: continue
+            val railHit = computeNonIdealRailHit(startBall, entry, play, railId, reboundRatio) ?: continue
             if (dist(startBall, railHit) < ballRadius * 1.5f || dist(railHit, entry) < ballRadius * 2.5f) {
                 continue
             }
@@ -1030,7 +1180,8 @@ object PoolAimGeometry {
     fun allRailBankPocketLines(
         ball: PointF2,
         rect: Rect4,
-        ballRadius: Float
+        ballRadius: Float,
+        reboundRatio: Float = 1.00f
     ): List<BankPocketLine> {
         val play = rect.inset(ballRadius)
         val startBall = clampToRect(ball, rect)
@@ -1045,13 +1196,7 @@ object PoolAimGeometry {
         val out = ArrayList<BankPocketLine>(bankSpecs.size)
         for ((pocketIdx, railId) in bankSpecs) {
             val entry = entries[pocketIdx]
-            val mirrored = when (railId) {
-                0 -> PointF2(entry.x, 2f * play.top - entry.y)
-                1 -> PointF2(entry.x, 2f * play.bottom - entry.y)
-                2 -> PointF2(2f * play.left - entry.x, entry.y)
-                else -> PointF2(2f * play.right - entry.x, entry.y)
-            }
-            val railHit = intersectRail(startBall, mirrored, play, railId) ?: continue
+            val railHit = computeNonIdealRailHit(startBall, entry, play, railId, reboundRatio) ?: continue
             if (dist(startBall, railHit) < ballRadius * 1.5f || dist(railHit, entry) < ballRadius * 2.5f) {
                 continue
             }
@@ -1192,9 +1337,10 @@ object PoolAimGeometry {
         allowCombo: Boolean = true,
         allowBank: Boolean = true,
         allowKick: Boolean = true,
-        maxMultiRails: Int = MAX_MULTI_RAIL_BOUNCES
+        maxMultiRails: Int = MAX_MULTI_RAIL_BOUNCES,
+        cueProfile: CueProfile = CueProfile()
     ): BallShotAvailability {
-        if (bestClearPocket(cue, ball, rect, ballRadius, allObstacles) != null) {
+        if (bestClearPocket(cue, ball, rect, ballRadius, allObstacles, maxCut = cueProfile.maxPlayableCutDeg) != null) {
             return BallShotAvailability.DIRECT
         }
         if (allowCombo && eligibleComboPartners.isNotEmpty() &&
@@ -1202,7 +1348,17 @@ object PoolAimGeometry {
         ) {
             return BallShotAvailability.COMBO_OR_BANK
         }
-        if (allowBank && bestClearBankPocket(cue, ball, rect, ballRadius, allObstacles) != null) {
+        val effectiveMaxRails = min(maxMultiRails, cueProfile.maxFeasibleRails)
+        if (allowBank && bestClearBankPocket(
+                cue = cue,
+                obj = ball,
+                rect = rect,
+                ballRadius = ballRadius,
+                obstacles = allObstacles,
+                maxCut = cueProfile.maxBankCutDeg,
+                reboundRatio = cueProfile.cushionRebound
+            ) != null
+        ) {
             return BallShotAvailability.COMBO_OR_BANK
         }
         if (allowKick && computeBestKickShot(
@@ -1211,20 +1367,24 @@ object PoolAimGeometry {
                 rect = rect,
                 ballRadius = ballRadius,
                 obstacles = allObstacles,
-                maxRails = maxMultiRails,
-                allowEscapeFallback = false
+                maxCut = cueProfile.maxBankCutDeg,
+                maxRails = effectiveMaxRails,
+                allowEscapeFallback = false,
+                cueProfile = cueProfile
             ) != null
         ) {
             return BallShotAvailability.COMBO_OR_BANK
         }
-        if (allowBank && maxMultiRails >= 2 && bestClearMultiRailBankPocket(
+        if (allowBank && effectiveMaxRails >= 2 && bestClearMultiRailBankPocket(
                 cue = cue,
                 obj = ball,
                 rect = rect,
                 ballRadius = ballRadius,
                 obstacles = allObstacles,
                 minRails = 2,
-                maxRails = maxMultiRails
+                maxRails = effectiveMaxRails,
+                maxCut = cueProfile.maxBankCutDeg,
+                cueProfile = cueProfile
             ) != null
         ) {
             return BallShotAvailability.COMBO_OR_BANK
@@ -1232,8 +1392,8 @@ object PoolAimGeometry {
         return BallShotAvailability.NONE
     }
     /**
-     * Automatic 1-rail clear bank fallback: mirrors each pocket entry across the 4 inset rails
-     * to find the easiest unobstructed 1-rail bank (`cue -> ghost`, `obj -> railHit`, `railHit -> entry`).
+     * Automatic 1-rail clear bank fallback: computes exact 1-rail cushion reflections across all 4
+     * inset rails (respecting [reboundRatio]) to find the easiest unobstructed 1-rail bank.
      */
     fun bestClearBankPocket(
         cue: PointF2,
@@ -1241,7 +1401,8 @@ object PoolAimGeometry {
         rect: Rect4,
         ballRadius: Float,
         obstacles: List<PointF2>,
-        maxCut: Float = MAX_BANK_CUT_DEG
+        maxCut: Float = MAX_BANK_CUT_DEG,
+        reboundRatio: Float = 1.00f
     ): Triple<Int, PointF2, Float>? {
         val otherBalls = filterOtherBalls(obstacles, cue, obj, ballRadius)
         val clearance = ballRadius * BALL_CLEARANCE_FACTOR
@@ -1252,15 +1413,8 @@ object PoolAimGeometry {
 
         for (i in entries.indices) {
             val entry = entries[i]
-            // Mirror pocket entry across all 4 inset cushion planes
-            val mirrors = listOf(
-                PointF2(entry.x, 2f * play.top - entry.y) to 0,    // top rail
-                PointF2(entry.x, 2f * play.bottom - entry.y) to 1, // bottom rail
-                PointF2(2f * play.left - entry.x, entry.y) to 2,   // left rail
-                PointF2(2f * play.right - entry.x, entry.y) to 3   // right rail
-            )
-            for ((mirrored, railId) in mirrors) {
-                val railHit = intersectRail(obj, mirrored, play, railId) ?: continue
+            for (railId in 0..3) {
+                val railHit = computeNonIdealRailHit(obj, entry, play, railId, reboundRatio) ?: continue
                 // Skip bounces landing inside any pocket mouth or on a beveled/curved jaw knuckle
                 if (hitsRailPocketJaw(railHit, rect, ballRadius)) continue
                 if (dist(railHit, entry) < ballRadius * 2.5f || dist(obj, railHit) < ballRadius * 1.5f) continue
@@ -1300,18 +1454,131 @@ object PoolAimGeometry {
         }
     }
 
+    /**
+     * Estimates required cue power (25..100%) calibrated to the equipped cue's [CueProfile.force]
+     * stat, total travel distance, cut angle, and per-cushion speed loss.
+     */
     private fun estimatePowerPct(
         travelLength: Float,
         railCount: Int,
         cutAngleDeg: Float,
-        tableWidth: Float
+        tableWidth: Float,
+        cueProfile: CueProfile = CueProfile()
     ): Int {
-        val cosCut = kotlin.math.cos(Math.toRadians(cutAngleDeg.coerceIn(0f, 75f).toDouble())).toFloat().coerceAtLeast(0.28f)
+        val cosCut = cos(Math.toRadians(cutAngleDeg.coerceIn(0f, 75f).toDouble())).toFloat().coerceAtLeast(0.28f)
         val effectiveLen = travelLength * (1f + 0.11f * railCount) / sqrt(cosCut)
-        val fullPowerRef = max(tableWidth, 1f) * 3.85f
+        val fullPowerRef = max(tableWidth, 1f) * (cueProfile.maxReachTableWidths * 0.78f).coerceAtLeast(1.8f)
         return ((effectiveLen / fullPowerRef) * 100f).toInt().coerceIn(25, 100)
     }
 
+    /**
+     * Refines a mirror-lattice seed launch angle [seedAngle] using bracketed secant/bisection so
+     * that after [railCount] non-ideal physics bounces ([reboundRatio] and [sideSpinKick]), the
+     * final outgoing ray lands dead-center on [target] (within `< 0.45 px`) along the exact same
+     * wall sequence [expectedWalls].
+     */
+    private fun solvePhysicsMultiRailTrajectory(
+        start: PointF2,
+        target: PointF2,
+        rect: Rect4,
+        ballRadius: Float,
+        railCount: Int,
+        seedAngle: Double,
+        expectedWalls: IntArray,
+        reboundRatio: Float,
+        sideSpinKick: Float
+    ): List<Segment>? {
+        fun evalMiss(angle: Double): Pair<Double, PhysicsTraceResult>? {
+            val trace = tracePhysicsSegments(start, angle, rect, railCount, ballRadius, reboundRatio, sideSpinKick)
+                ?: return null
+            if (!trace.wallSequence.contentEquals(expectedWalls)) return null
+            val lastHit = trace.segments.last().end
+            val dx = (target.x - lastHit.x).toDouble()
+            val dy = (target.y - lastHit.y).toDouble()
+            val dot = dx * trace.outDir.x + dy * trace.outDir.y
+            if (dot <= ballRadius * 0.8) return null
+            // Signed perpendicular miss of outgoing ray relative to target
+            val miss = dx * trace.outDir.y - dy * trace.outDir.x
+            return miss to trace
+        }
+
+        val tolPx = max(0.45, ballRadius * 0.03)
+        val seedEval = evalMiss(seedAngle)
+        if (seedEval != null && abs(seedEval.first) <= tolPx) {
+            return seedEval.second.segments
+        }
+
+        // Sample small offsets around seedAngle to locate a sign-change bracket on the same wall sequence
+        val offsets = doubleArrayOf(
+            0.0, 0.015, -0.015, 0.04, -0.04, 0.08, -0.08, 0.14, -0.14, 0.22, -0.22, 0.30, -0.30
+        )
+        var loA = 0.0
+        var loM = 0.0
+        var hiA = 0.0
+        var hiM = 0.0
+        var bracketed = false
+        val validSamples = ArrayList<Pair<Double, Double>>(offsets.size)
+
+        for (off in offsets) {
+            val a = seedAngle + off
+            val res = evalMiss(a) ?: continue
+            if (abs(res.first) <= tolPx) return res.second.segments
+            validSamples.add(a to res.first)
+        }
+        if (validSamples.size < 2) return null
+        validSamples.sortBy { it.first }
+        for (i in 0 until validSamples.lastIndex) {
+            val (a1, m1) = validSamples[i]
+            val (a2, m2) = validSamples[i + 1]
+            if ((m1 < 0.0 && m2 > 0.0) || (m1 > 0.0 && m2 < 0.0)) {
+                loA = a1; loM = m1; hiA = a2; hiM = m2
+                bracketed = true
+                break
+            }
+        }
+        if (!bracketed) return null
+
+        var bestSegs: List<Segment>? = null
+        var bestAbsMiss = Double.POSITIVE_INFINITY
+        repeat(14) {
+            val denom = hiM - loM
+            val midA = if (abs(denom) > 1e-6) {
+                val sec = loA - loM * (hiA - loA) / denom
+                if (sec > loA + 0.05 * (hiA - loA) && sec < hiA - 0.05 * (hiA - loA)) sec else 0.5 * (loA + hiA)
+            } else {
+                0.5 * (loA + hiA)
+            }
+            val res = evalMiss(midA)
+            val useA: Double
+            val useRes: Pair<Double, PhysicsTraceResult>
+            if (res != null) {
+                useA = midA
+                useRes = res
+            } else {
+                val bisA = 0.5 * (loA + hiA)
+                val bisRes = evalMiss(bisA) ?: return bestSegs
+                useA = bisA
+                useRes = bisRes
+            }
+            val m = useRes.first
+            if (abs(m) < bestAbsMiss) {
+                bestAbsMiss = abs(m)
+                bestSegs = useRes.second.segments
+            }
+            if (abs(m) <= tolPx) return useRes.second.segments
+            if ((loM < 0.0 && m < 0.0) || (loM > 0.0 && m > 0.0)) {
+                loA = useA; loM = m
+            } else {
+                hiA = useA; hiM = m
+            }
+        }
+        return if (bestAbsMiss <= max(1.5, ballRadius * 0.12)) bestSegs else null
+    }
+
+    /**
+     * Exact unfolded mirror-lattice multi-rail path solver (`minRails..maxRails`, up to 8 rails)
+     * with optional non-ideal cushion restitution ([reboundRatio]) and active English ([sideSpinKick]).
+     */
     private fun findBestMultiRailPath(
         start: PointF2,
         target: PointF2,
@@ -1322,6 +1589,8 @@ object PoolAimGeometry {
         maxTravelLength: Float,
         legObstacles: List<PointF2>,
         earlyLegExtraObstacle: PointF2?,
+        reboundRatio: Float = 1.00f,
+        sideSpinKick: Float = 0f,
         validateFinalLeg: (lastBounce: PointF2, firstBounce: PointF2) -> Float?
     ): MultiRailCandidate? {
         val play = rect.inset(ballRadius)
@@ -1333,6 +1602,7 @@ object PoolAimGeometry {
         val minInterDist = ballRadius * 1.50f
         val minFinalDist = ballRadius * 1.20f
         val lengthTol = max(3.0f, ballRadius * 0.40f)
+        val hasPhysicsAdjust = abs(reboundRatio - 1.00f) > 1e-3f || abs(sideSpinKick) > 1e-3f
 
         var best: MultiRailCandidate? = null
         val hiRails = maxRails.coerceIn(minRails, MAX_MULTI_RAIL_BOUNCES)
@@ -1346,6 +1616,7 @@ object PoolAimGeometry {
                 }
             }
 
+            // Enumerate all lattice cells (i, j) with |i| + |j| == k (4*k cells total)
             for (absI in 0..k) {
                 val absJ = k - absI
                 val iSigns = if (absI == 0) intArrayOf(0) else intArrayOf(-absI, absI)
@@ -1355,20 +1626,48 @@ object PoolAimGeometry {
                     for (cj in jSigns) {
                         val my = mirrorCoord(target.y, play.top, playH, cj)
                         val mirrored = PointF2(mx, my)
-                        val totalLen = dist(exactStart, mirrored)
-                        if (totalLen > maxTravelLength || totalLen < ballRadius * 3f) continue
+                        val idealLen = dist(exactStart, mirrored)
+                        if (idealLen > maxTravelLength * 1.12f || idealLen < ballRadius * 3f) continue
 
-                        val dir = unit(exactStart, mirrored)
-                        val segs = bankSegments(exactStart, dir, rect, maxBanks = k, ballRadius = ballRadius)
-                        if (segs.size != k) continue
+                        val seedAngle = atan2((mirrored.y - exactStart.y).toDouble(), (mirrored.x - exactStart.x).toDouble())
+                        val idealTrace = tracePhysicsSegments(
+                            start = exactStart,
+                            angleRad = seedAngle,
+                            rect = rect,
+                            maxBanks = k,
+                            ballRadius = ballRadius,
+                            reboundRatio = 1.00f,
+                            sideSpinKick = 0f
+                        ) ?: continue
+                        val idealSegs = idealTrace.segments
+                        if (idealSegs.size != k) continue
+                        val idealFolded = pathLength(idealSegs) + dist(idealSegs.last().end, target)
+                        if (abs(idealFolded - idealLen) > lengthTol) continue
+
+                        val segs = if (hasPhysicsAdjust) {
+                            solvePhysicsMultiRailTrajectory(
+                                start = exactStart,
+                                target = target,
+                                rect = rect,
+                                ballRadius = ballRadius,
+                                railCount = k,
+                                seedAngle = seedAngle,
+                                expectedWalls = idealTrace.wallSequence,
+                                reboundRatio = reboundRatio,
+                                sideSpinKick = sideSpinKick
+                            ) ?: continue
+                        } else {
+                            idealSegs
+                        }
 
                         val lastHit = segs.last().end
                         val finalLegLen = dist(lastHit, target)
                         if (finalLegLen < minFinalDist) continue
 
                         val foldedLen = pathLength(segs) + finalLegLen
-                        if (abs(foldedLen - totalLen) > lengthTol) continue
+                        if (foldedLen > maxTravelLength) continue
 
+                        // Validate first bounce and pocket-jaw exclusion on every cushion hit
                         if (dist(exactStart, segs[0].end) < minFirstDist) continue
                         var bounceOk = true
                         for (idx in segs.indices) {
@@ -1386,6 +1685,7 @@ object PoolAimGeometry {
 
                         val cutDeg = validateFinalLeg(lastHit, segs[0].end) ?: continue
 
+                        // Obstacle clearance on legs 0..k-1 (plus optional extra obstacle like obj on kicks)
                         var clear = true
                         for (idx in segs.indices) {
                             val a = if (idx == 0) exactStart else segs[idx - 1].end
@@ -1403,6 +1703,7 @@ object PoolAimGeometry {
                         }
                         if (!clear) continue
 
+                        // Final leg obstacle clearance
                         if (!isPathClear(lastHit, target, legObstacles, clearance)) continue
 
                         val score = k * 20f + cutDeg * 1.35f + (foldedLen / max(rect.width, 1f)) * 18f
@@ -1421,6 +1722,9 @@ object PoolAimGeometry {
         return best
     }
 
+    /**
+     * Multi-rail object-ball bank shot finder (`2..8` rails) calibrated to [cueProfile].
+     */
     fun bestClearMultiRailBankPocket(
         cue: PointF2,
         obj: PointF2,
@@ -1429,14 +1733,18 @@ object PoolAimGeometry {
         obstacles: List<PointF2>,
         minRails: Int = 2,
         maxRails: Int = MAX_MULTI_RAIL_BOUNCES,
-        maxCut: Float = MAX_BANK_CUT_DEG
+        maxCut: Float = MAX_BANK_CUT_DEG,
+        cueProfile: CueProfile = CueProfile()
     ): MultiRailBankInfo? {
         if (dist(cue, obj) <= ballRadius * SELF_BALL_IGNORE_FACTOR) return null
         val otherBalls = filterOtherBalls(obstacles, cue, obj, ballRadius)
         val clearance = ballRadius * BALL_CLEARANCE_FACTOR
         val playMargin = rect.inset(ballRadius * 0.55f)
         val entries = pocketEntryCenters(rect, ballRadius)
-        val maxObjTravel = rect.width * 5.6f
+        val effectiveMaxRails = min(maxRails, cueProfile.maxFeasibleRails)
+        if (effectiveMaxRails < minRails) return null
+        val maxObjTravel = rect.width * (cueProfile.maxReachTableWidths * 0.95f)
+        val reboundRatio = cueProfile.effectiveReboundRatio(powerPct = 85)
 
         var bestInfo: MultiRailBankInfo? = null
         var bestScore = Float.POSITIVE_INFINITY
@@ -1449,10 +1757,12 @@ object PoolAimGeometry {
                 rect = rect,
                 ballRadius = ballRadius,
                 minRails = minRails,
-                maxRails = maxRails,
+                maxRails = effectiveMaxRails,
                 maxTravelLength = maxObjTravel,
                 legObstacles = otherBalls,
-                earlyLegExtraObstacle = cue
+                earlyLegExtraObstacle = cue,
+                reboundRatio = reboundRatio,
+                sideSpinKick = 0f
             ) { lastBounce, firstBounce ->
                 if (findRailBlockPoint(lastBounce, entry, i, entries, rect, ballRadius) != null) {
                     return@findBestMultiRailPath null
@@ -1478,13 +1788,19 @@ object PoolAimGeometry {
                     railHits = cand.railHits,
                     cutAngleDeg = cand.cutAngleDeg,
                     totalLength = totalLen,
-                    recommendedPowerPct = estimatePowerPct(totalLen, cand.railHits.size, cand.cutAngleDeg, rect.width)
+                    recommendedPowerPct = estimatePowerPct(
+                        totalLen, cand.railHits.size, cand.cutAngleDeg, rect.width, cueProfile
+                    )
                 )
             }
         }
         return bestInfo
     }
 
+    /**
+     * Multi-rail cue-ball kick & snooker-escape finder (`1..8` rails) calibrated to [cueProfile]
+     * (Force reach/compression, Aim cut limit, Cushion Rebound ratio, and active Left/Right English).
+     */
     fun computeBestKickShot(
         cue: PointF2,
         obj: PointF2,
@@ -1493,18 +1809,23 @@ object PoolAimGeometry {
         obstacles: List<PointF2>,
         maxCut: Float = 75f,
         maxRails: Int = MAX_MULTI_RAIL_BOUNCES,
-        allowEscapeFallback: Boolean = true
+        allowEscapeFallback: Boolean = true,
+        cueProfile: CueProfile = CueProfile()
     ): KickShotInfo? {
         if (dist(cue, obj) <= ballRadius * SELF_BALL_IGNORE_FACTOR) return null
         val otherBalls = filterOtherBalls(obstacles, cue, obj, ballRadius)
         val clearance = ballRadius * BALL_CLEARANCE_FACTOR
         val entries = pocketEntryCenters(rect, ballRadius)
         val railMargin = ballRadius * 0.55f
-        val maxCueTravel = rect.width * 5.8f
+        val effectiveMaxRails = min(maxRails, cueProfile.maxFeasibleRails).coerceAtLeast(1)
+        val maxCueTravel = rect.width * cueProfile.maxReachTableWidths
+        val reboundRatio = cueProfile.effectiveReboundRatio(powerPct = 85)
+        val sideSpinKick = cueProfile.railSpinKick()
 
         var best: KickShotInfo? = null
         var bestScore = Float.POSITIVE_INFINITY
 
+        // Pass 1: 1..effectiveMaxRails Kick-to-Pot into any unobstructed pocket
         for (i in entries.indices) {
             val entry = entries[i]
             if (dist(obj, entry) <= 2f * ballRadius) continue
@@ -1525,10 +1846,12 @@ object PoolAimGeometry {
                 rect = rect,
                 ballRadius = ballRadius,
                 minRails = 1,
-                maxRails = maxRails,
+                maxRails = effectiveMaxRails,
                 maxTravelLength = maxCueTravel,
                 legObstacles = otherBalls,
-                earlyLegExtraObstacle = obj
+                earlyLegExtraObstacle = obj,
+                reboundRatio = reboundRatio,
+                sideSpinKick = sideSpinKick
             ) { lastBounce, _ ->
                 val angle = trueCutAngle(lastBounce, obj, entry, ballRadius)
                 if (angle <= maxCut) angle else null
@@ -1546,19 +1869,22 @@ object PoolAimGeometry {
                     cutAngleDeg = cand.cutAngleDeg,
                     totalLength = totalLen,
                     isEscapeOnly = false,
-                    recommendedPowerPct = estimatePowerPct(totalLen, cand.railHits.size, cand.cutAngleDeg, rect.width)
+                    recommendedPowerPct = estimatePowerPct(
+                        totalLen, cand.railHits.size, cand.cutAngleDeg, rect.width, cueProfile
+                    )
                 )
             }
         }
         if (best != null || !allowEscapeFallback) return best
 
+        // Pass 2: 1..effectiveMaxRails Snooker Escape (legal contact on obj when no pocket pot is open)
         val playContact = rect.inset(ballRadius * 0.65f)
         var bestEscape: KickShotInfo? = null
         var bestEscapeScore = Float.POSITIVE_INFINITY
         for (step in 0 until 12) {
             val theta = step * (Math.PI * 2.0 / 12.0)
-            val ux = kotlin.math.cos(theta).toFloat()
-            val uy = kotlin.math.sin(theta).toFloat()
+            val ux = cos(theta).toFloat()
+            val uy = sin(theta).toFloat()
             val contactGhost = PointF2(obj.x + ux * 2f * ballRadius, obj.y + uy * 2f * ballRadius)
             if (!playContact.contains(contactGhost)) continue
             if (otherBalls.any { dist(it, contactGhost) < clearance }) continue
@@ -1570,10 +1896,12 @@ object PoolAimGeometry {
                 rect = rect,
                 ballRadius = ballRadius,
                 minRails = 1,
-                maxRails = maxRails,
+                maxRails = effectiveMaxRails,
                 maxTravelLength = maxCueTravel,
                 legObstacles = otherBalls,
-                earlyLegExtraObstacle = obj
+                earlyLegExtraObstacle = obj,
+                reboundRatio = reboundRatio,
+                sideSpinKick = sideSpinKick
             ) { lastBounce, _ ->
                 val angle = angleBetween(
                     PointF2(contactGhost.x - lastBounce.x, contactGhost.y - lastBounce.y),
@@ -1592,7 +1920,9 @@ object PoolAimGeometry {
                     cutAngleDeg = cand.cutAngleDeg,
                     totalLength = cand.travelLength,
                     isEscapeOnly = true,
-                    recommendedPowerPct = estimatePowerPct(cand.travelLength, cand.railHits.size, cand.cutAngleDeg, rect.width)
+                    recommendedPowerPct = estimatePowerPct(
+                        cand.travelLength, cand.railHits.size, cand.cutAngleDeg, rect.width, cueProfile
+                    )
                 )
             }
         }
@@ -1682,7 +2012,9 @@ object PoolAimGeometry {
      * 1. Finds the easiest obstruction-free direct pocket (`bestClearPocket`), targeting exact entry gates.
      * 2. If all direct pockets are blocked, checks legal 2-ball combination shots (`evaluateCombinationShots`).
      * 3. Next, falls back to an obstruction-free 1-rail bank (`bestClearBankPocket`).
-     * 4. If the cue ball is snookered from hitting `obj` directly, falls back to a 1-rail kick (`computeBestKickShot`).
+     * 4. If the cue ball is snookered from hitting `obj` directly, falls back to a 1..[maxMultiRails] kick-to-pot.
+     * 5. If all direct & 1-rail banks are blocked, checks multi-rail object-ball banks (`2..[maxMultiRails]`).
+     * 6. Finally, if no pocket can be legally potted, finds a 1..[maxMultiRails] legal snooker escape hitting `obj`.
      */
     fun computeGhostShot(
         cue: PointF2,
@@ -1690,16 +2022,19 @@ object PoolAimGeometry {
         rect: Rect4,
         ballRadius: Float,
         obstacles: List<PointF2> = emptyList(),
-        maxCut: Float = MAX_PLAYABLE_CUT_DEG,
+        maxCut: Float? = null,
         allowKickFallback: Boolean = true,
         eligibleComboPartners: List<PointF2> = emptyList(),
         allowComboFallback: Boolean = false,
-        maxMultiRails: Int = MAX_MULTI_RAIL_BOUNCES
+        maxMultiRails: Int = MAX_MULTI_RAIL_BOUNCES,
+        cueProfile: CueProfile = CueProfile()
     ): GhostShotInfo? {
         if (dist(cue, obj) < ballRadius * SELF_BALL_IGNORE_FACTOR) return null
         val entries = pocketEntryCenters(rect, ballRadius)
+        val effectiveDirectCut = maxCut ?: cueProfile.maxPlayableCutDeg
+        val effectiveBankCut = cueProfile.maxBankCutDeg
 
-        val direct = bestClearPocket(cue, obj, rect, ballRadius, obstacles, maxCut)
+        val direct = bestClearPocket(cue, obj, rect, ballRadius, obstacles, effectiveDirectCut)
         if (direct != null) {
             val (idx, angle) = direct
             val entry = entries[idx]
@@ -1723,6 +2058,7 @@ object PoolAimGeometry {
             )
         }
 
+        // Fallback 1: legal 2-ball combination (plant) shot
         if (allowComboFallback && eligibleComboPartners.isNotEmpty()) {
             val combo = evaluateCombinationShots(
                 cue = cue,
@@ -1753,7 +2089,16 @@ object PoolAimGeometry {
             }
         }
 
-        val bank = bestClearBankPocket(cue, obj, rect, ballRadius, obstacles)
+        // Fallback 2: unobstructed 1-rail bank shot (respecting cueProfile.cushionRebound)
+        val bank = bestClearBankPocket(
+            cue = cue,
+            obj = obj,
+            rect = rect,
+            ballRadius = ballRadius,
+            obstacles = obstacles,
+            maxCut = effectiveBankCut,
+            reboundRatio = cueProfile.cushionRebound
+        )
         if (bank != null) {
             val (idx, railHit, angle) = bank
             val entry = entries[idx]
@@ -1772,14 +2117,15 @@ object PoolAimGeometry {
                 bankRailHit = railHit,
                 bankRailHits = listOf(railHit),
                 kickRailHit = null,
-                recommendedPowerPct = estimatePowerPct(totalLen, 1, angle, rect.width),
+                recommendedPowerPct = estimatePowerPct(totalLen, 1, angle, rect.width, cueProfile),
                 cueDeflectionEnd = deflectEnd,
                 scratchRisk = scratch
             )
         }
 
-        val cappedRails = maxMultiRails.coerceIn(1, MAX_MULTI_RAIL_BOUNCES)
+        val cappedRails = min(maxMultiRails, cueProfile.maxFeasibleRails).coerceIn(1, MAX_MULTI_RAIL_BOUNCES)
 
+        // Fallback 3: 1..cappedRails cue-ball kick-to-pot when cue is snookered
         if (allowKickFallback) {
             val kickPot = computeBestKickShot(
                 cue = cue,
@@ -1787,8 +2133,10 @@ object PoolAimGeometry {
                 rect = rect,
                 ballRadius = ballRadius,
                 obstacles = obstacles,
+                maxCut = effectiveBankCut,
                 maxRails = cappedRails,
-                allowEscapeFallback = false
+                allowEscapeFallback = false,
+                cueProfile = cueProfile
             )
             if (kickPot != null) {
                 val diff = difficulty(
@@ -1818,6 +2166,7 @@ object PoolAimGeometry {
             }
         }
 
+        // Fallback 4: 2..cappedRails full-power object-ball bank when direct & 1-rail banks are blocked
         if (cappedRails >= 2) {
             val multiBank = bestClearMultiRailBankPocket(
                 cue = cue,
@@ -1826,7 +2175,9 @@ object PoolAimGeometry {
                 ballRadius = ballRadius,
                 obstacles = obstacles,
                 minRails = 2,
-                maxRails = cappedRails
+                maxRails = cappedRails,
+                maxCut = effectiveBankCut,
+                cueProfile = cueProfile
             )
             if (multiBank != null) {
                 val diff = difficulty(
@@ -1855,6 +2206,7 @@ object PoolAimGeometry {
             }
         }
 
+        // Fallback 5: 1..cappedRails legal snooker escape (contact-only) when no pocket is open
         if (allowKickFallback) {
             val escape = computeBestKickShot(
                 cue = cue,
@@ -1862,8 +2214,10 @@ object PoolAimGeometry {
                 rect = rect,
                 ballRadius = ballRadius,
                 obstacles = obstacles,
+                maxCut = effectiveBankCut,
                 maxRails = cappedRails,
-                allowEscapeFallback = true
+                allowEscapeFallback = true,
+                cueProfile = cueProfile
             )
             if (escape != null) {
                 val diff = difficulty(
